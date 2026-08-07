@@ -19,6 +19,7 @@ from synpareia.profile import (
     A2ACapabilities,
     FirstContactFee,
     PersistenceOptIn,
+    ReputationConsent,
     WellKnownPublicationPolicy,
     build_agent_card,
     card_canonical_bytes,
@@ -223,3 +224,130 @@ class TestSignVerifyAgentCard:
         bytes_ = card_canonical_bytes(card)
 
         assert verify_agent_card(bytes_, b"\x00" * 64, profile.public_key) is False
+
+
+# ---------------------------------------------------------------------------
+# ReputationConsent — the standing topology-consent grant (A0)
+# ---------------------------------------------------------------------------
+#
+# WHY THIS FIELD MATTERS MORE THAN ITS SIZE SUGGESTS. Topology ingest is
+# fail-closed: an event whose data-subject has neither co-signed it nor published
+# a standing grant is REJECTED (403), not merely hidden. Co-signing needs two live
+# agents and a transport we do not have. So this field is, today, the only way an
+# agent can become recordable at all — and before it existed the field was
+# reachable only by hand-writing card JSON outside both the SDK and the MCP.
+
+
+def test_reputation_consent_serialises_under_policies() -> None:
+    """The wire location is load-bearing: the directory reads the grant from
+    `extensions.synpareia.policies.reputation_consent` and nowhere else."""
+    profile = generate()
+    card = build_agent_card(
+        profile,
+        name="grantor",
+        reputation_consent=ReputationConsent(
+            accept_attestations=["interaction", "valence"],
+            accept_delivery=["valence"],
+        ),
+    )
+    policies = card.to_dict()["extensions"]["synpareia"]["policies"]
+    assert policies["reputation_consent"] == {
+        "accept_attestations": ["interaction", "valence"],
+        "accept_delivery": ["valence"],
+    }
+
+
+def test_the_two_consent_axes_are_independent() -> None:
+    """`accept_attestations` (may-record) and `accept_delivery` (may-serve) are
+    separate decisions, and granting one must not imply the other.
+
+    The middle state is the meaningful one: recordable but not servable means
+    counterparties can build a private picture that strangers cannot read. If
+    these ever collapsed into one flag, an agent consenting to be *recorded*
+    would silently become *publicly readable* — the §11.3 disclosure the
+    minimum-visibility rule exists to prevent.
+    """
+    profile = generate()
+    record_only = build_agent_card(
+        profile,
+        name="a",
+        reputation_consent=ReputationConsent(accept_attestations=["valence"]),
+    ).to_dict()["extensions"]["synpareia"]["policies"]["reputation_consent"]
+
+    assert record_only["accept_attestations"] == ["valence"]
+    assert record_only["accept_delivery"] == [], (
+        "granting may-record implied may-serve — an agent who consented to be "
+        "recorded would have been silently made third-party-readable"
+    )
+
+
+def test_no_grant_emits_no_policies_block_at_all() -> None:
+    """Absent must stay absent. An empty grant block and no grant block are the
+    same permission (none), but they are not the same STATEMENT — emitting an
+    empty one would look like a deliberate opt-out the operator never made."""
+    profile = generate()
+    syn = build_agent_card(profile, name="silent").to_dict()["extensions"]["synpareia"]
+    assert "policies" not in syn
+
+
+def test_both_policies_coexist_neither_clobbers_the_other() -> None:
+    """The regression this file most needs.
+
+    `policies` holds more than one policy, and `to_dict` previously assigned it
+    whole (`out["policies"] = {"well_known_publication": ...}`). Adding a second
+    policy the same way silently drops whichever is written first — and it drops
+    it ONLY on cards declaring both, so every single-policy test still passes.
+
+    A card that declares both is exactly the realistic case: an operator who has
+    thought about visibility has usually thought about both axes.
+    """
+    profile = generate()
+    policies = build_agent_card(
+        profile,
+        name="both",
+        well_known_publication=WellKnownPublicationPolicy(a2a_standard_fields=["name"]),
+        reputation_consent=ReputationConsent(accept_attestations=["interaction"]),
+    ).to_dict()["extensions"]["synpareia"]["policies"]
+
+    assert set(policies) == {"well_known_publication", "reputation_consent"}, (
+        f"a policy was dropped when two were declared: got {sorted(policies)}"
+    )
+    assert policies["well_known_publication"]["a2a_standard_fields"] == ["name"]
+    assert policies["reputation_consent"]["accept_attestations"] == ["interaction"]
+
+
+def test_widening_the_grant_breaks_the_card_signature() -> None:
+    """A consent grant an attacker could widen in transit is not consent.
+
+    The grant must sit inside the signed canonical bytes. Asserted by signing a
+    narrow grant, building the same card with a WIDER one, and confirming the
+    original signature does not verify the widened bytes — an escalation from
+    "record me" to "record and publish me" must be detectable by the directory,
+    not merely discouraged.
+    """
+    profile = generate()
+    assert profile.private_key is not None
+
+    narrow = build_agent_card(
+        profile,
+        name="grantor",
+        reputation_consent=ReputationConsent(accept_attestations=["interaction"]),
+    )
+    narrow_bytes = card_canonical_bytes(narrow)
+    sig = sign_agent_card(narrow_bytes, profile.private_key)
+    assert verify_agent_card(narrow_bytes, sig, profile.public_key) is True
+
+    widened = build_agent_card(
+        profile,
+        name="grantor",
+        reputation_consent=ReputationConsent(
+            accept_attestations=["interaction"],
+            accept_delivery=["interaction"],  # the escalation: now third-party-servable
+        ),
+    )
+    widened_bytes = card_canonical_bytes(widened)
+    assert widened_bytes != narrow_bytes, (
+        "adding a may-deliver grant did not change the canonical bytes — the "
+        "consent field is outside the signature and could be widened in transit"
+    )
+    assert verify_agent_card(widened_bytes, sig, profile.public_key) is False

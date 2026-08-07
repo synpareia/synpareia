@@ -156,3 +156,65 @@ def test_full_scale_magnitude_maps_to_one() -> None:
     # boundary: magnitude == MILLI is valid → w == 1.0
     ev = map_tags(_base(interaction_magnitude=MILLI), author_did=DID_A)[0]
     assert ev.w == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# raw_v — the pre-asymmetry value the mapper is the only layer to see
+# ---------------------------------------------------------------------------
+
+
+def test_map_tags_carries_the_pre_asymmetry_value_for_a_negative_valence() -> None:
+    """`raw_v` must be what the author asserted, `v` what the accumulator receives.
+
+    The mapper is the only layer holding both numbers, so if it does not pass `raw_v`
+    along the pre-transform value exists nowhere outside the event log. Negatives are
+    the only case where the two differ, which is why this asserts on a negative — a
+    positive-valence check would pass even if `raw_v` simply mirrored `v`.
+    """
+    a, b = "did:synpareia:aaa", "did:synpareia:bbb"
+    events = map_tags(
+        {
+            "tag_schema_version": "1",
+            "parties": [a, b],
+            "interaction_magnitude": 1000,
+            "valence": -400,
+        },
+        a,
+    )
+    valence = next(e for e in events if e.channel == VALENCE_CHANNEL)
+    assert valence.v == pytest.approx(-0.6), (
+        f"the 1.5x asymmetry was not applied to v (got {valence.v}) — this test's "
+        "premise is gone and its raw_v assertion proves nothing"
+    )
+    assert valence.raw_v == pytest.approx(-0.4), (
+        f"raw_v is {valence.raw_v}, not the -0.4 the author submitted; if it equals v "
+        "the field mirrors the transform instead of recording what preceded it"
+    )
+
+
+def test_map_tags_leaves_a_positive_valence_untransformed() -> None:
+    """No asymmetry on the positive branch, so the two values coincide there."""
+    a, b = "did:synpareia:aaa", "did:synpareia:bbb"
+    events = map_tags(
+        {
+            "tag_schema_version": "1",
+            "parties": [a, b],
+            "interaction_magnitude": 1000,
+            "valence": 400,
+        },
+        a,
+    )
+    valence = next(e for e in events if e.channel == VALENCE_CHANNEL)
+    assert valence.v == pytest.approx(0.4)
+    assert valence.raw_v == pytest.approx(0.4)
+
+
+def test_the_interaction_delta_carries_no_transformed_value() -> None:
+    """The channel has no value, so there is nothing for raw_v to disagree with."""
+    a, b = "did:synpareia:aaa", "did:synpareia:bbb"
+    events = map_tags(
+        {"tag_schema_version": "1", "parties": [a, b], "interaction_magnitude": 500}, a
+    )
+    interaction = next(e for e in events if e.channel == INTERACTION_CHANNEL)
+    assert interaction.v == 0.0
+    assert interaction.raw_v == 0.0

@@ -6,7 +6,7 @@ import asyncio
 import base64
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx
 
@@ -21,6 +21,11 @@ from synpareia.witness.ephemeral import (
     RevealPayload,
     VerifyAttestation,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -365,48 +370,84 @@ class WitnessClient:
 class SyncWitnessClient:
     """Synchronous wrapper around WitnessClient.
 
-    For use in non-async contexts. Each method runs the async
-    version in a new event loop.
+    For use in non-async contexts. The client owns one event loop for its lifetime and
+    runs every call on it; `close()` shuts down the HTTP connection and the loop.
 
     Usage::
 
+        with SyncWitnessClient("https://witness.synpareia.com") as client:
+            info = client.get_witness_info()
+            seal = client.timestamp_seal(block.content_hash)
+
+    or, equivalently::
+
         client = SyncWitnessClient("https://witness.synpareia.com")
-        seal = client.timestamp_seal(block.content_hash)
-        client.close()
+        try:
+            seal = client.timestamp_seal(block.content_hash)
+        finally:
+            client.close()
+
+    ONE LOOP PER CLIENT, NOT ONE PER CALL. Until 0.7.0 each method wrapped its coroutine
+    in its own `asyncio.run()`, which creates and destroys a loop per call — while the
+    underlying `httpx.AsyncClient`, and therefore its keep-alive connection pool, was
+    created once in `__init__`. The pooled socket stayed registered with the loop that
+    first used it, so the *second* call on any instance died in the transport's close
+    callback with `RuntimeError: Event loop is closed`. It was deterministic against any
+    HTTP/1.1 server, which is to say against the real witness, and it made the documented
+    three-call sequence above raise for every reader who copied it.
     """
 
     def __init__(self, base_url: str, *, timeout: float = 10.0) -> None:
         self._async_client = WitnessClient(base_url, timeout=timeout)
+        self._loop = asyncio.new_event_loop()
+
+    def __enter__(self) -> SyncWitnessClient:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        if self._loop.is_closed():
+            coro.close()
+            raise RuntimeError("SyncWitnessClient is closed")
+        return self._loop.run_until_complete(coro)
 
     def close(self) -> None:
-        asyncio.run(self._async_client.close())
+        """Close the HTTP connection and the loop. Safe to call more than once."""
+        if self._loop.is_closed():
+            return
+        try:
+            self._loop.run_until_complete(self._async_client.close())
+        finally:
+            self._loop.close()
 
     def get_witness_info(self) -> WitnessInfo:
-        return asyncio.run(self._async_client.get_witness_info())
+        return self._run(self._async_client.get_witness_info())
 
     def timestamp_seal(self, block_hash: bytes) -> SealPayload:
-        return asyncio.run(self._async_client.timestamp_seal(block_hash))
+        return self._run(self._async_client.timestamp_seal(block_hash))
 
     def state_seal(self, chain_id: str, chain_head: bytes) -> SealPayload:
-        return asyncio.run(self._async_client.state_seal(chain_id, chain_head))
+        return self._run(self._async_client.state_seal(chain_id, chain_head))
 
     def submit_conclusion(
         self, conclusion_key: str, requester_id: str, commitment_hash: bytes
     ) -> ConclusionStatus:
-        return asyncio.run(
+        return self._run(
             self._async_client.submit_conclusion(conclusion_key, requester_id, commitment_hash)
         )
 
     def get_conclusion(self, conclusion_key: str) -> ConclusionStatus:
-        return asyncio.run(self._async_client.get_conclusion(conclusion_key))
+        return self._run(self._async_client.get_conclusion(conclusion_key))
 
     def request_challenge(self, target_id: str, chain_id: str | None = None) -> ChallengeInfo:
-        return asyncio.run(self._async_client.request_challenge(target_id, chain_id))
+        return self._run(self._async_client.request_challenge(target_id, chain_id))
 
     def respond_challenge(
         self, challenge_id: str, requester_id: str, response_block_hash: bytes
     ) -> tuple[bool, str | None]:
-        return asyncio.run(
+        return self._run(
             self._async_client.respond_challenge(challenge_id, requester_id, response_block_hash)
         )
 

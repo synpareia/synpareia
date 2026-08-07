@@ -26,7 +26,9 @@ v1 tag schema (``"1"``):
       "interaction_magnitude": 1..1000,   # milli-units → interaction channel
       "valence": -1000..1000,             # OPTIONAL milli-units: author's feeling
                                           #   about the *other* party → valence channel
-      "context": "general"                # OPTIONAL: v1 is always "general"
+      "context": "general"                # OPTIONAL: short lowercase slug, <=32 chars.
+                                          #   v1 maps no meaning from it; "general" is
+                                          #   the conventional value, NOT an enforced one
     }
 
 Mapping (v1):
@@ -40,6 +42,7 @@ Mapping (v1):
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -56,6 +59,25 @@ SUPPORTED_TAG_VERSIONS: frozenset[str] = frozenset({"1"})
 #: Milli-unit scale for the integer-encoded magnitude/valence fields (floats are
 #: not JCS-canonicalisable, so the signed wire format uses integers).
 MILLI = 1000
+
+#: ``context`` is a category label, not prose. It was previously validated only as
+#: ``isinstance(str)``, with no length or charset bound, so a caller could put
+#: arbitrary text — commercial terms, a named person, an email address, a megabyte of
+#: anything — into the tag payload, and the directory persists every allowlisted key
+#: verbatim. Under a standing delivery grant such a row is network-traversable, so
+#: smuggled text would be servable to third parties.
+#:
+#: THIS BOUNDS THE SHAPE, NOT THE VOCABULARY, and the distinction is worth stating
+#: because an earlier version of this comment claimed otherwise. A deny-by-default key
+#: allowlist governs which *keys* may appear; it says nothing about what may travel
+#: inside an approved one, which is how an allowlisted key with an unbounded value type
+#: became an unbounded field. What is enforced here is that a value is a short lowercase
+#: slug. Any of ~36^32 slugs still passes, so a carelessly chosen one can still say more
+#: than it should — the bound makes content-shaped values impossible, not careless ones.
+#: Restricting v1 to a closed vocabulary would close that remainder, and is deliberately
+#: not done here: the field exists for forward-compatibility with context-tagged valence,
+#: and narrowing it to a single literal is a separate decision from stopping prose.
+_CONTEXT_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?")
 
 #: The v1 tag vocabulary — deny-by-default. Any key outside this set is rejected,
 #: so an author cannot stuff arbitrary content into the (content-less) event log
@@ -74,6 +96,16 @@ class TagMappedEvent:
     is 0.0, ``subjects`` is both. For ``valence`` (directional): ``did_a`` is the
     author (from), ``did_b`` is the target (to), ``w`` is the backing weight, ``v``
     the signed value, ``subjects`` is the target only.
+
+    ``raw_v`` is ``v`` **before** the version's value transform — for v1, before the
+    1.5× negative asymmetry. It is carried so the contribution row can record it and
+    stay interpretable on its own: the mapper is the only layer that holds both
+    numbers, so if it does not pass ``raw_v`` along, the pre-transform value exists
+    nowhere outside the event log. v1's transform is *piecewise*-linear (identity on
+    non-negatives, ×1.5 on negatives) and — the property that matters — **invertible**,
+    so ``raw_v`` is recoverable arithmetically today; it is carried against a *later*
+    schema version whose mapping may not be. On channels with no transform
+    (interaction) ``raw_v == v``.
     """
 
     channel: str
@@ -82,6 +114,7 @@ class TagMappedEvent:
     w: float
     v: float
     subjects: tuple[str, ...]
+    raw_v: float = 0.0
 
 
 class TagValidationError(ValueError):
@@ -130,7 +163,16 @@ def validate_tags(payload: Mapping[str, object]) -> str:
             f"valence, if present, must be an integer in [-{MILLI}, {MILLI}] milli-units",
         )
     if "context" in payload and payload["context"] is not None:
-        _require(isinstance(payload["context"], str), "context, if present, must be a string")
+        ctx = payload["context"]
+        _require(isinstance(ctx, str), "context, if present, must be a string")
+        assert isinstance(ctx, str)  # noqa: S101 — narrowing; _require raised otherwise
+        _require(
+            bool(_CONTEXT_RE.fullmatch(ctx)),
+            "context must be a short lowercase slug matching "
+            f"{_CONTEXT_RE.pattern} (v1 vocabulary is 'general'); it is a category "
+            "label, not a free-text field, and free text here would put content "
+            "into an event log documented as content-less",
+        )
     return version  # type: ignore[return-value]
 
 
@@ -155,6 +197,7 @@ def map_tags(payload: Mapping[str, object], author_did: str) -> list[TagMappedEv
             w=mag,
             v=0.0,
             subjects=tuple(parties),
+            raw_v=0.0,  # no value transform on this channel
         )
     ]
 
@@ -176,6 +219,7 @@ def map_tags(payload: Mapping[str, object], author_did: str) -> list[TagMappedEv
                 w=mag,
                 v=v,
                 subjects=(target,),
+                raw_v=raw,  # pre-asymmetry; `v` is what the accumulator receives
             )
         )
     return events

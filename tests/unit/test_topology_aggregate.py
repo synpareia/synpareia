@@ -14,6 +14,7 @@ import math
 import pytest
 
 from synpareia.topology import (
+    THIRD_PARTY_VISIBLE,
     VISIBILITY_NETWORK_TRAVERSABLE,
     SummaryStat,
     TopologyStore,
@@ -83,7 +84,7 @@ def test_direct_neighbour_undiscounted_two_hop_discounted() -> None:
     # A—B—C, all familiarity=1 → nf = 1/(1+1) = 0.5 per hop
     _fam(store := TopologyStore(), A, B)
     _fam(store, B, C)
-    w = transitive_author_weights(store, A, alpha=0.5, max_hops=3)
+    w = transitive_author_weights(store, A, visibilities=None, alpha=0.5, max_hops=3)
     assert w[B] == pytest.approx(0.5)  # direct: nf only
     assert w[C] == pytest.approx(0.5 * 0.5 * 0.5)  # nf·nf·(1-α)
 
@@ -94,7 +95,7 @@ def test_alpha_out_of_unit_range_rejected(bad_alpha: float) -> None:
     (inverting the sybil guarantee), α>1 would make hop factors negative."""
     _fam(store := TopologyStore(), A, B)
     with pytest.raises(ValueError, match="alpha must be in"):
-        transitive_author_weights(store, A, alpha=bad_alpha)
+        transitive_author_weights(store, A, visibilities=None, alpha=bad_alpha)
     # and through the full aggregate path
     with pytest.raises(ValueError, match="alpha must be in"):
         aggregate_reputation(store, A, B, alpha=bad_alpha)
@@ -103,7 +104,7 @@ def test_alpha_out_of_unit_range_rejected(bad_alpha: float) -> None:
 def test_alpha_one_degenerates_to_one_hop() -> None:
     _fam(store := TopologyStore(), A, B)
     _fam(store, B, C)
-    w = transitive_author_weights(store, A, alpha=1.0, max_hops=3)
+    w = transitive_author_weights(store, A, visibilities=None, alpha=1.0, max_hops=3)
     assert B in w  # direct survives (undiscounted by α)
     assert C not in w  # (1-α)=0 zeroes every transitive hop
 
@@ -112,14 +113,14 @@ def test_two_askers_get_different_weights() -> None:
     # A—B—C: A's trust in C is 2-hop; B's trust in C is 1-hop → different
     _fam(store := TopologyStore(), A, B)
     _fam(store, B, C)
-    wa = transitive_author_weights(store, A, alpha=0.5, max_hops=3)
-    wb = transitive_author_weights(store, B, alpha=0.5, max_hops=3)
+    wa = transitive_author_weights(store, A, visibilities=None, alpha=0.5, max_hops=3)
+    wb = transitive_author_weights(store, B, visibilities=None, alpha=0.5, max_hops=3)
     assert wb[C] > wa[C]  # B is closer to C than A is → personalised
 
 
 def test_unconnected_asker_sees_nothing() -> None:
     _fam(store := TopologyStore(), B, C)  # a cluster A is not part of
-    w = transitive_author_weights(store, A, alpha=0.5, max_hops=3)
+    w = transitive_author_weights(store, A, visibilities=None, alpha=0.5, max_hops=3)
     assert w == {}  # A reaches nobody
 
 
@@ -128,7 +129,7 @@ def test_best_path_wins_when_two_paths_exist() -> None:
     _fam(store := TopologyStore(), A, B)
     _fam(store, B, C)
     _fam(store, A, C)
-    w = transitive_author_weights(store, A, alpha=0.5, max_hops=3)
+    w = transitive_author_weights(store, A, visibilities=None, alpha=0.5, max_hops=3)
     assert w[C] == pytest.approx(0.5)  # direct nf, not the discounted 2-hop value
 
 
@@ -136,7 +137,7 @@ def test_max_hops_bounds_reach() -> None:
     _fam(store := TopologyStore(), A, B)
     _fam(store, B, C)
     _fam(store, C, D)
-    w = transitive_author_weights(store, A, alpha=0.5, max_hops=2)
+    w = transitive_author_weights(store, A, visibilities=None, alpha=0.5, max_hops=2)
     assert C in w  # 2 hops, within bound
     assert D not in w  # 3 hops, beyond max_hops=2
 
@@ -304,3 +305,171 @@ def test_erase_clears_both_visibility_classes() -> None:
         assert after.served_moment_visible(
             VALENCE_CHANNEL, B, X, frozenset({NET})
         ).sw == pytest.approx(0.0)
+
+
+# --- BI-3: minimum-visibility gates REACHABILITY, not just opinions ---------
+#
+# WHY THESE EXIST. Filtering valence alone was insufficient and the SDK said so
+# against itself (audit D-11): `transitive_author_weights` summed familiarity across
+# every visibility class, so a third-party asker could REACH an author only a
+# bilateral edge connected them to. The author's opinion was correctly filtered, but
+# their *contribution to the aggregate at all* disclosed that the bilateral edge
+# existed. §11.3 BI-3 requires the filter to gate reachability; these pin that.
+
+
+def _bilateral_fam(store: TopologyStore, a: str, b: str, weight: float = 1.0) -> None:
+    """Familiarity with NO may-deliver consent — third-party-invisible by default."""
+    store.record_co_interaction(a, b, weight=weight)
+
+
+def _visible_fam(store: TopologyStore, a: str, b: str, weight: float = 1.0) -> None:
+    store.record_co_interaction(a, b, weight=weight, visibility=VISIBILITY_NETWORK_TRAVERSABLE)
+
+
+def test_bilateral_edge_does_not_make_an_author_reachable() -> None:
+    """The D-11 leak, directly. A reaches B (visible); B reaches C ONLY bilaterally.
+
+    C's opinion of X must not enter A's aggregate — not because the opinion is hidden
+    (it is network-traversable) but because the PATH to C is not A's to traverse.
+    """
+    store = TopologyStore()
+    _visible_fam(store, A, B)
+    _bilateral_fam(store, B, C)  # B–C is private to B and C
+    _net_valence(store, C, X, 1.0)  # C's opinion is itself publishable
+
+    weights = transitive_author_weights(store, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=3)
+    assert C not in weights, "a bilateral edge made C reachable — the D-11 leak"
+
+    served = aggregate_reputation(store, A, X, max_hops=3)
+    assert served.confidence == pytest.approx(0.0), (
+        "C's opinion reached A's served aggregate through a bilateral edge"
+    )
+
+
+def test_the_same_graph_with_a_visible_hop_does_reach() -> None:
+    """Positive control for the test above.
+
+    Without this, `C not in weights` would also pass if the walk were simply broken.
+    Identical graph, one edge promoted to network-traversable.
+    """
+    store = TopologyStore()
+    _visible_fam(store, A, B)
+    _visible_fam(store, B, C)
+    _net_valence(store, C, X, 1.0)
+
+    weights = transitive_author_weights(store, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=3)
+    assert C in weights
+
+    served = aggregate_reputation(store, A, X, max_hops=3)
+    assert served.confidence > 0.0
+
+
+def test_the_asker_own_bilateral_edge_is_not_gated() -> None:
+    """The asymmetry: a party may see their own edges.
+
+    A–B is bilateral, but A is a party to it. Gating hop 1 would drop A's own
+    relationships out of A's own trust computation — wrong, and it would also make
+    the aggregate depend on whether A had consented to publish edges A already knows
+    about.
+    """
+    store = TopologyStore()
+    _bilateral_fam(store, A, B)
+    _net_valence(store, B, X, 1.0)
+
+    weights = transitive_author_weights(store, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=3)
+    assert B in weights, "the asker's own bilateral edge was gated"
+
+    served = aggregate_reputation(store, A, X, max_hops=3)
+    assert served.confidence > 0.0
+
+
+def test_visibilities_none_reads_every_class() -> None:
+    """`None` is the explicit 'no gate' value — a party reading their own graph."""
+    store = TopologyStore()
+    _visible_fam(store, A, B)
+    _bilateral_fam(store, B, C)
+
+    gated = transitive_author_weights(store, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=3)
+    ungated = transitive_author_weights(store, A, visibilities=None, max_hops=3)
+    assert C not in gated
+    assert C in ungated
+
+
+def test_visibilities_is_required_not_defaulted() -> None:
+    """Fail-closed by construction.
+
+    A default would be fail-OPEN: a future caller serving a third party who omitted
+    the argument would leak silently. Omitting it must be a TypeError, not a
+    permissive read. This is the test that keeps the signature honest.
+    """
+    store = TopologyStore()
+    _visible_fam(store, A, B)
+    with pytest.raises(TypeError):
+        transitive_author_weights(store, A, max_hops=3)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("hops", [1, 2, 3])
+def test_gating_holds_regardless_of_hop_distance(hops: int) -> None:
+    """BI-3: 'applied regardless of hop distance (trust ⊥ visibility)'.
+
+    A bilateral edge planted at each depth must block traversal past it wherever it
+    sits, not only adjacent to the asker.
+    """
+    chain = [A, B, C, D, X]
+    store = TopologyStore()
+    for i in range(len(chain) - 1):
+        if i == hops:
+            _bilateral_fam(store, chain[i], chain[i + 1])
+        else:
+            _visible_fam(store, chain[i], chain[i + 1])
+
+    weights = transitive_author_weights(store, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=4)
+    beyond = chain[hops + 1 :]
+    assert not (set(beyond) & set(weights)), (
+        f"bilateral edge at hop {hops} did not block traversal; leaked {beyond}"
+    )
+
+
+def test_a_mixed_visibility_edge_contributes_only_its_visible_portion() -> None:
+    """BI-3 is per-EVENT, not per-edge — the case an independent review found unpinned.
+
+    Every other visibility test here uses an edge that is *wholly* bilateral or
+    *wholly* network-traversable, so they all pass against an implementation that
+    decides at edge granularity: "any visible backing at all ⇒ serve the whole
+    edge". That leaks the magnitude of the bilateral portion into the served weight
+    — reachability correct, value over-disclosed — and it passed the entire suite.
+
+    BI-3's words are "an event contributes to A's served aggregate only if every
+    party's may-deliver authorises A's reachable set". Events, not edges.
+    """
+    store = TopologyStore()
+    _visible_fam(store, A, B)
+
+    mixed = TopologyStore()
+    _visible_fam(mixed, A, B)
+    # Same visible backing as `store`, plus a large bilateral component on the SAME
+    # edge. The bilateral part must not raise the weight A sees.
+    _bilateral_fam(mixed, A, B, weight=9.0)
+
+    baseline = transitive_author_weights(store, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=2)
+    with_hidden = transitive_author_weights(mixed, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=2)
+    # NOTE: A–B is the asker's own edge, so hop 1 is intentionally ungated — this
+    # pair is the control showing the two stores differ when unfiltered.
+    assert with_hidden[B] > baseline[B], "expected the asker's own hop to see both classes"
+
+    # The real assertion: a THIRD-PARTY edge's hidden portion must not leak.
+    store2 = TopologyStore()
+    _visible_fam(store2, A, B)
+    _visible_fam(store2, B, C)
+
+    mixed2 = TopologyStore()
+    _visible_fam(mixed2, A, B)
+    _visible_fam(mixed2, B, C)
+    _bilateral_fam(mixed2, B, C, weight=9.0)  # hidden backing on a non-asker edge
+
+    w_base = transitive_author_weights(store2, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=3)
+    w_mixed = transitive_author_weights(mixed2, A, visibilities=THIRD_PARTY_VISIBLE, max_hops=3)
+    assert w_mixed[C] == pytest.approx(w_base[C]), (
+        "the bilateral portion of the B–C edge raised A's trust in C — the served "
+        "weight discloses hidden backing (per-edge rather than per-event filtering)"
+    )

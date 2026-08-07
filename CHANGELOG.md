@@ -5,6 +5,369 @@ All notable changes to the synpareia SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-08-07
+
+Closes the §11.3 minimum-visibility control (BI-3) — the delivery-slice
+precondition the topology aggregation design review left open. Minor bump under
+the pre-1.0 SemVer caveat: the signature change below is breaking for direct
+callers of `transitive_author_weights`, deliberately and with no shim.
+
+### Security
+
+- **`cryptography` floor raised to `>=50.0.0`** (was `>=48.0.1`), which clears **three**
+  advisories affecting the old floor, not one. Derived from OSV for
+  `cryptography==48.0.1`, rather than from the single CVE that prompted the bump:
+
+  | Advisory | What | Affected | Fixed in |
+  |---|---|---|---|
+  | PYSEC-2026-3552 (CVE-2026-69247, GHSA-g6cj-pr64-35w5) | Bleichenbacher oracle in PKCS#7 `EnvelopedData` decryption | 44.0.0 – 49.x | 50.0.0 |
+  | PYSEC-2026-3553 (CVE-2026-69249, GHSA-jwv3-5hgf-82ww) | Duplicate self-signed intermediates cause exponential path-building | all prior | 49.0.0 |
+  | PYSEC-2026-3554 (CVE-2026-69248, GHSA-m2h6-j472-rp4c) | X.509 verifier accepts wildcard DNS names, escaping `permittedSubtrees` | all prior | 49.0.0 |
+
+  **None is reachable through this package's API** — synpareia uses Ed25519 signing, key
+  serialisation and `InvalidSignature`, and calls neither PKCS#7 nor the X.509 path
+  builder. The floor is raised anyway: a floor states what an installing environment is
+  *allowed to resolve*, and an identity library should not be the reason a vulnerable
+  `cryptography` is admissible in someone else's virtualenv. (An earlier draft of this
+  entry credited only PYSEC-2026-3552, because only the triggering CVE was looked up. The
+  other two are arguably closer to this library's remit than the one that prompted the
+  bump.) If you are pinned below 50.0.0 for an unrelated reason, 0.6.x remains installable.
+
+### Added
+
+- **`synpareia.topology.build_topology_event` / `build_interaction_tags`, and
+  `ProfileClient.submit_event`** — the client side of the topology write path.
+
+  The ingest endpoint takes a co-signable block whose content is a canonicalised
+  tag payload, submitted over an RFC 9421-signed request. Both halves are exact
+  and neither failure is diagnostic. Nothing published built that envelope, so
+  recording an interaction meant reproducing the block-signing rules by hand.
+
+  `build_interaction_tags` emits parties, a magnitude, an optional valence — and
+  no free text. `context`, the one remaining free-ish field, is now bounded at the
+  schema (see Breaking, below), so content-lessness no longer rests on how the
+  payload is used. Magnitude and valence stay separate because "a lot together,
+  went badly" and "barely interacted, went fine" are different facts.
+
+  `deliverable=False` by default — the author's half of may-deliver, fail-closed.
+  Publishing an event that should have been private cannot be undone; not
+  publishing one that should have been public is a re-send. The counterparty's
+  grant is the other half, and neither side can override the other.
+
+  `block_id` and `created_at` are caller-supplied because both bind into the
+  signing envelope, from which the directory derives the event hash — so a retry
+  must reuse both or it records a second interaction. (They do not enter
+  `content_hash`, which covers the tags alone.)
+
+- **`ReputationConsent`** — the standing topology-consent grant, on
+  `SynpareiaExtensions` and as a `build_agent_card(reputation_consent=...)`
+  parameter. Serialised at `extensions.synpareia.policies.reputation_consent`,
+  which is where the directory reads it.
+
+  **This closes a total gap, not a convenience one.** Topology ingest is
+  fail-closed: an event whose data-subject has neither co-signed it nor published
+  a standing grant is *rejected* (403), not merely hidden. The field existed only
+  in the service's own schema. Nothing in this SDK or the MCP could emit it, so
+  reaching the field meant hand-writing card JSON outside the card builder and
+  signing it yourself — mechanically possible, but nothing an agent would
+  discover. In practice agents did not grant, so counterparties' attestations
+  about them were refused. Two axes, kept
+  independent by design: `accept_attestations` (may-record) and `accept_delivery`
+  (may-serve into a third party's aggregate).
+
+  Additive: cards that omit it serialise byte-identically to before, and no
+  `policies` block is emitted when no policy is set.
+
+- **Contribution provenance — `TagMappedEvent.raw_v` and `Contribution.tag_schema_version`
+  / `.raw_v`.** A contribution is now self-describing: it records which tag-mapping
+  version produced its numbers and the value before that version's transform.
+
+  Why it is needed: erasure is contribution-granular, so the contribution ledger and
+  the event log have independent lifecycles — the log row can be pruned while the
+  contributions survive. Such a survivor kept counting at full weight with nothing
+  saying which mapping produced it, so it could be neither deprecated nor recomputed
+  under a re-tuned coefficient. `TagMappedEvent` carries `raw_v` because the mapper is
+  the only layer holding both the raw and transformed value; without it the
+  pre-transform number exists nowhere outside the log.
+
+  Ratified as design rule 6 in `topology-erasure-design.md` §9.
+
+  **`Contribution.raw_v` is required — keyword-only, no default — and that is the
+  point.** It is the one field here that does not default, because the only available
+  default is `0.0`, which does not mean "unstated": it means the author recorded a
+  neutral valence. A contribution that silently claims neutrality is a false
+  provenance record, and worse than the absence this field replaced, since the ledger
+  is what an Art. 17 erasure and any later re-weighting are computed from. Breaking
+  for anyone constructing `Contribution` directly; `tag_schema_version` and
+  `TagMappedEvent.raw_v` do default, so those two are additive.
+
+- **`ProfileClient.get_reputation` / `SyncProfileClient.get_reputation`** — the
+  read half of the topology loop, and the half that had no client at all.
+
+  `submit_event` (above) sends interaction events; nothing could ask what the
+  network made of them. The directory computed a personalised aggregate and
+  served it from no route, so the SDK had nothing to call. It does now:
+  `GET /api/v2/reputation/{subject_did}`, returning `{subject, magnitude,
+  confidence}`.
+
+  **`confidence` is an accumulated backing weight, not a probability** — no upper
+  bound, and `0.0` means "nothing visible to you backs this subject", at which
+  point `magnitude` is meaningless rather than neutral. The docstring says so
+  where a caller will read it, because `{magnitude: 0.0, confidence: 0.0}` and a
+  genuinely middling agent are the same two numbers otherwise.
+
+  The answer is **anchored on the caller** — the walk starts from `asker_did`, so
+  two askers legitimately get different numbers for one subject and there is no
+  global score. Nothing identifies who contributed or by what path. An unknown
+  subject is `confidence: 0.0`, not a 404, so the route cannot be used to test
+  whether a DID exists.
+
+  Signed per call with a **fresh nonce** rather than the client's default
+  derivation over `(body, path, method)`: this is a GET with an empty body, so
+  that derivation is constant per (asker, subject) — and re-reading the same
+  subject is a genuinely new operation, not a retry, so a nonce that never
+  changes would be rejected by any nonce-dedup layer from the second read
+  onwards. RFC 9421 leaves nonce tracking to the verifier, so that is a change
+  the directory can make without touching the client. This is a uniqueness
+  property, not a replay defence — `created`/`expires` are per-call and covered
+  by the signature, so repeat reads were never byte-identical, and a captured
+  header set stays replayable for the signature's 60-second lifetime either way.
+  `_sigauth_headers` grew an optional `nonce` parameter for this; the same
+  reasoning applies it to `delete_history_version` and `delete_profile`, whose
+  bodies are constant under the default `reason=None`. `publish` and
+  `submit_event` keep the derivation, where a repeated body really is a retry.
+
+  `SyncProfileClient` also gains **`submit_event`**, which it had been missing:
+  without it a sync caller could publish and delete a card but could not
+  participate in reputation at either end.
+
+  **The hosted directory does not serve this route yet.** `GET /api/v2/reputation/{did}`
+  is in the directory's source tree and is not in the deployed image, so calling this
+  against `synpareia.com` returns **404** — not the `confidence: 0.0` the paragraph above
+  promises. That is deployment lag, not design; point `base_url` at a directory built from
+  a tree that mounts it, or wait for the deploy. `submit_event` is unaffected —
+  `/api/v2/events` has been live since 2026-06-10. The method docstring carries the same
+  caveat, because a reader hitting the 404 will be looking there, not here.
+
+  **The response is validated before it is returned.** `subject` must be the DID you
+  asked about; `magnitude` must be a finite number in `[-1, 1]`; `confidence` a finite
+  number `>= 0`. Anything else raises `ValueError`. This is not defensiveness about our
+  own service: `json.loads` accepts bare `Infinity`, `-Infinity` and `NaN`, none of which
+  are JSON, so a directory (or anything between you and it) can emit
+  `confidence: Infinity`, which outranks every honest report forever, or `NaN`, which
+  compares False against every threshold and quietly takes the untrusted branch while
+  making any sort order undefined. Both arrive at the call site looking like numbers.
+  Until this release the body was returned straight from `resp.json()`, so every promise
+  the docstring made about it was documentation rather than behaviour.
+
+### Changed
+
+- **Dev-extra `pytest` floor raised `>=8.0` → `>=9.0.3`** (dev only; not in the published
+  wheel's dependency set). The old floor described a configuration nothing ran: `uv`
+  resolves the newest compatible pytest, so the suite has been developed and gated against
+  9.x throughout while declaring support for 8.0.
+
+### Breaking
+
+- **The `context` tag is now bounded to a short lowercase slug.** `validate_tags`
+  requires it to match `[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?` — at most 32
+  characters, lowercase alphanumerics with interior `-`/`_`. Previously it was
+  checked only with `isinstance(str)`, so **any** string was accepted. Uppercase,
+  spaces, punctuation, an empty string, and anything over 32 characters now raise
+  `TagValidationError`; the field remains optional and omitting it is unaffected.
+
+  Why it is breaking rather than a fix quietly applied: a payload that 0.6.0 signed
+  and the directory accepted may now be refused, and the refusal happens
+  directory-side, so a caller finds out from a 422 after a signed round trip.
+
+  The reason for the bound is that an allowlisted key with an unbounded value type
+  is an unbounded field. Deny-by-default governs which *keys* may appear; it says
+  nothing about what travels inside an approved one. `context` was allowlisted, and
+  the directory persists every allowlisted key verbatim into a log whose stated
+  property is that it holds no content — so prose, contact details or arbitrary
+  length rode in through the front door, and under a standing delivery grant such a
+  row is servable to third parties.
+
+  **Migrating:** pass a category slug (`"general"`, `"code-review"`, `"trade"`), or
+  omit the field. It is a machine-readable label, not a description of what
+  happened, and v1 derives no meaning from it. Anything that was carrying a
+  sentence was carrying content into a content-less log, which is the case this
+  closes.
+
+- **`transitive_author_weights` now requires a `visibilities` argument.** It has
+  no default, and that is the point. A default would be fail-*open*: a caller
+  serving a third party who simply omitted the argument would leak, silently.
+  Pass `None` to state explicitly that no gate applies (a party reading their own
+  graph — the previous behaviour); pass `THIRD_PARTY_VISIBLE` when the asker is
+  not a party. Omitting it is now a `TypeError`, which is the intended migration
+  signal: every call site should be re-read rather than mechanically patched.
+
+### Fixed
+
+- **A topology accumulator could be pushed to `inf` by two *finite* arguments, and
+  an `inf` cell is unerasable.** `update_valence` and `record_co_interaction`
+  validated their weight and value one at a time. Neither validated the `w·v`
+  product they are multiplied into, and neither could validate the sum the cell
+  arrives at, since that depends on prior state. So `update_valence(w=1e308,
+  v=1e308)` overflowed on the first event, and two `record_co_interaction(weight=1e308)`
+  calls overflowed by accumulation with every individual weight finite.
+
+  The consequence is not a large number, it is a permanent one. Contribution-subtract
+  erasure computes `inf - inf = nan`, the cell is never dropped, and the served
+  magnitude is pinned where no honest event can move it — in the reproduction,
+  `erase_contributions` returned a nonzero count while leaving familiarity at `inf`.
+
+  Both places a cell is *written* now check it — which is narrower than "both places a
+  cell value is computed", the claim an earlier draft of this entry made.
+  `EdgePair.with_channel_event`
+  raises `ValueError` if the cell it just computed is non-finite, so the write is
+  refused with the store and the ledger both untouched. `EdgePair.with_moment_subtracted`
+  — the **erasure** path — does the same, which matters because it is reachable from a
+  cell that every individual write was allowed to build: events `+1.7e308, -1.7e308,
+  +1.7e308` give running sums that are all finite, and erasing the middle one computes
+  `1.7e308 - (-1.7e308) = inf`. Unguarded, that reproduced this entry's own headline
+  outcome — `erase_contributions` reporting full success while leaving the value
+  pinned — through the sibling path. Relatedly, the erasure index now returns
+  contributions in sorted `event_hash` order; it iterated a set, so the subtraction
+  order that decides whether an intermediate result overflows varied with
+  `PYTHONHASHSEED`.
+
+  The check is on the *result*, not the arguments: it is the property the existing
+  guards were for. **This can reject calls that 0.6.x accepted** — both writes and
+  erasures — but only ones that would produce or preserve an unerasable edge, and the
+  bounded tag path (`w ≤ 1.0`, `|v| ≤ 1.5`) cannot reach it, so no wire-level caller is
+  affected.
+
+  **What a refused erasure costs, stated rather than glossed.** `erase_contributions`
+  walks a subject's revocable contributions and subtracts them one at a time, so a
+  refusal partway through leaves the earlier ones already subtracted and already
+  dropped from the ledger, loses the count, and never reaches the later ones —
+  *including contributions on edges that have nothing to do with the overflow*. The
+  walk is in sorted `event_hash` order, so a retry aborts at the same place and the
+  blockage does not clear by itself. That is a real availability cost, and on those
+  unrelated edges the unguarded 0.6.x behaviour was better: refuse-loudly is the right
+  default here only because the alternative is `erase_contributions` reporting full
+  success while leaving a value pinned forever. Collect-and-continue — erase everything
+  erasable, then raise with the list that could not be — is the repair, and it is
+  tracked rather than shipped in this release. `zero_revocable_bucket` (posture 3)
+  remains available for an edge that contribution-subtract cannot resolve.
+
+  **A third site is not guarded, deliberately.** `EdgePair.served_moment`,
+  `served_moment_visible` and `_bucket_moment` compute a value by *summing* cells
+  through `Moment.__add__`, which has no check, so two writes that each land in a
+  different cell can both be accepted while their sum is not finite. Which cells:
+  **bucket and visibility only**. Channel and direction are never summed across — every
+  read filters to one channel and one direction first — so the reachable case is two
+  writes to the same channel and direction that differ in revocability or in visibility
+  class.
+
+  What that surfaces as is **not uniform**, and an earlier draft of this paragraph said
+  it always raised. Only one of the three cases raises; the other two are silent, and one
+  of those two serves an ordinary-looking neutral value rather than an extreme one. So the
+  third site can return a wrong number without anyone being told. Which case does what is
+  pinned by `test_what_a_non_finite_cell_sum_actually_serves` in
+  `tests/unit/test_topology_overflow_erasure.py` and is deliberately not restated here —
+  it was restated in five files and the same case was wrong in all five.
+
+  In none of the three is erasability affected — the stored cells stay finite, so
+  contribution-subtract still recovers the edge — and all three are pre-existing: 0.6.x
+  has no cell guard at all and behaves identically. It is not fixed by a third call-site
+  guard because the invariant belongs on `Moment` itself, which is a wider behaviour
+  change than this release was scoped for.
+
+  The write half was found by the 0.7.0 publish-gate pentest (H-1); the erasure half by
+  the fresh-context close-read of the release commit, after the write-half fix had
+  already been asserted complete. Regression tests
+  `tests/unit/test_topology_overflow_erasure.py`, registry entry `PENTEST-H-1`.
+
+- **`SyncWitnessClient` raised `RuntimeError: Event loop is closed` on its second
+  call.** Every method wrapped its coroutine in its own `asyncio.run()`, creating
+  and destroying an event loop per call, while the underlying `httpx.AsyncClient`
+  — and therefore its keep-alive connection pool — was created once in
+  `__init__`. The pooled socket stayed registered with the loop that first used
+  it, so the second call died in the transport's close callback.
+
+  Deterministic against any HTTP/1.1 server, which is to say against the real
+  witness: one call worked, the next always raised. It shipped in 0.6.0, and the
+  documented sequence — `get_witness_info()`, `timestamp_seal()`, `close()` — is
+  three calls, so the published example on
+  [Concepts: seals](https://synpareia.com/concepts/seals/) raised for anyone who
+  copied it. The page's code was correct throughout; the client under it was not.
+
+  The client now owns one loop for its lifetime and runs every call on it.
+  `close()` is idempotent, and `SyncWitnessClient` is now a context manager.
+
+  It survived because the sync wrapper had **no test at all** —
+  `tests/unit/test_witness_sync_client.py` is the first. That test stubs a real
+  socket rather than a transport: a mock holds no socket, so nothing is bound to
+  a loop and the check would pass against the broken client. Its first draft
+  proved the point by going green on unfixed code, because
+  `BaseHTTPRequestHandler` defaults to HTTP/1.0 and pools nothing —
+  `test_the_stub_keeps_the_connection_alive` now asserts that precondition
+  directly.
+
+- **`SyncProfileClient` had the identical event-loop defect, and this is the release
+  that fixes both.** Same shape, same cause: eleven methods each wrapped their coroutine
+  in `asyncio.run()` while the `httpx.AsyncClient` and its keep-alive pool were built
+  once in `__init__`, so the *second* call on any instance raised `RuntimeError: Event
+  loop is closed` — deterministically, against any HTTP/1.1 server. It now owns one loop
+  for its lifetime, `close()` is idempotent, and using a closed client raises a sentence
+  that names the cause instead of the same opaque transport error.
+
+  Worth stating plainly, because it is the more useful half: the sibling class was fixed
+  *in this release* and the warning was not carried across, while `SyncProfileClient`
+  shipped two brand-new methods in the same release. The existing tests could not have
+  caught it — all of them drive `httpx.ASGITransport`, which calls the app in-process and
+  opens no socket, so nothing is ever bound to a loop. `tests/integration/test_profile_client_sync_loop.py`
+  uses a real loopback `http.server` with `protocol_version = "HTTP/1.1"`, which is the
+  one thing that makes the connection pool real.
+
+- **Minimum-visibility now gates REACHABILITY, not just opinions (audit D-11).**
+  Valence was already filtered, so a bilateral opinion never reached a
+  third-party asker. But the transitive familiarity walk summed across every
+  visibility class, so an asker could *reach* an author that only a bilateral
+  edge connected them to — and that author's contribution to the served
+  aggregate disclosed the bilateral edge's existence merely by being there. The
+  content was hidden and the topology was not. The walk is now filtered through
+  the new `EdgePair.served_familiarity_visible`, and an edge with no visible
+  backing is not traversable.
+
+  The filter is deliberately **not uniform**: edges incident to the asker are
+  read unfiltered, because the asker is a party to their own edges and already
+  knows they exist — gating them would drop the asker's own relationships out of
+  their own trust computation. This mirrors the asymmetry `aggregate_reputation`
+  already applied to opinions. Applied at every hop beyond the first, regardless
+  of distance (trust ⊥ visibility).
+
+  The SDK carried a KNOWN GAP note against itself for this (`model.py`,
+  `aggregate.py`) blocking any third-party serving of the aggregate. Both notes
+  are removed because the gap is closed, not because it was reworded.
+
+### Added
+
+- **`EdgePair.served_familiarity_visible(from_did, to_did, visibilities)`** — the
+  walk-side counterpart to `served_moment_visible`.
+
+### Security
+
+- **Ships dependency floors that never reached PyPI.** The 2026-06-19 CVE sweep
+  raised `cryptography>=48.0.1` and added `idna>=3.15`, but no release followed —
+  PyPI's latest is 0.6.0, still declaring `cryptography>=42.0` and no `idna` floor.
+  0.7.0 is therefore the release that finally protects *fresh installs*. Called out
+  explicitly because the rest of this entry is about BI-3 and a reader would
+  otherwise not know the floors travel with it.
+
+### Not in this release
+
+- **BI-5 is NOT closed.** The §11.3 review conditions delivery on BI-1…BI-5, and
+  BI-5 asks for an integration test (an event withheld by visibility does not
+  influence an out-of-scope asker's aggregate, exercised through the directory)
+  and a property test over arbitrary mixed-visibility graphs. What landed here is
+  9 SDK unit tests including a mixed-visibility case. Delivery is not shipping in
+  this release, so deferring is defensible — but the gate's own words are
+  "delivery MUST NOT ship … until they hold", and silence would have read as
+  closure. Tracked.
+
 ## [0.6.0] - 2026-06-10
 
 Launch-hardening release driven by the 2026-06-10 fresh-eyes audit (defect IDs
@@ -166,7 +529,7 @@ Phase 0.2 of the funnel-implementation-roadmap; the last item closing out Phase 
 - **Key-loss is intentionally terminal under v1.** Without the old private key, no valid KEY_ROTATION block can be minted; there is no v1-defined recovery path. M-of-N social recovery, witness-attested re-attestation, etc. are out of scope. See `docs/explorations/chain-policy-primitive.md` §7 for the long-term recovery strategy.
 - Per the roadmap's `simplicity-NC2` note: no key has actually been rotated pre-launch. KEY_ROTATION ships now to lock in the design surface and unblock Phase 1's signature-auth model under the rotation chain — but the lifecycle path doesn't actually run until post-launch. 24 unit tests cover the protocol; first real exercise will be a launch-week dojo scenario.
 
-## [0.3.0] - 2026-04-21
+## [0.3.0] - 2026-04-30
 
 Chain policy primitive, multi-party negotiation, threshold commitments, and witness ephemeral attestations. Two red-team passes with all CRITICAL/HIGH findings fixed. Pre-publish gate close-read (2026-04-30) added: `SyncWitnessClient` deprecation fix (E9), `AmendmentRules` serialization made path-collision-safe, `from_public_key` validates 32-byte input.
 
@@ -212,7 +575,7 @@ Chain policy primitive, multi-party negotiation, threshold commitments, and witn
 
 - Dead `synpareia.signing.sign_block` helper (R8/ADV-040). Use `create_block` with JCS-canonical signing envelope via `block._signing_envelope`.
 
-## [0.2.0] - 2026-04-16
+## [0.2.0] - 2026-04-14
 
 Tier 4 — witness client, seal verification, offline attestations.
 
