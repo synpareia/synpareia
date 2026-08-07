@@ -113,15 +113,24 @@ class TopologyStore:
         event_hash: str | None,
         revocable: bool,
         visibility: str = DEFAULT_VISIBILITY,
+        raw_v: float | None = None,
     ) -> None:
         """Shared write path: validate, project ``Moment(w, w·v)`` onto the
         channel's accumulator (in the ``visibility`` cell), record the contribution.
         ``subjects`` is the data-subject set for erasure (caller computes it per
-        channel semantics)."""
+        channel semantics).
+
+        ``raw_v=None`` means no mapper transformed this value, so the pre-transform
+        value IS ``v`` — true of every direct call into this store, which is why the
+        contribution's version is :data:`DIRECT_WRITE_SCHEMA_VERSION`. Callers that
+        DID apply a transform (the tag mapper) must pass the untransformed value."""
         if event_hash is not None and self._ledger.has(event_hash):
             return  # ingest idempotency
         key = ordered_pair_key(from_did, to_did)
         pair = self._edges.get(key) or EdgePair.new(from_did, to_did)
+        # `with_channel_event` refuses (ValueError) rather than returning a pair with a
+        # non-finite cell, so an overflowing write raises here with nothing mutated —
+        # `self._edges` and the ledger below are both still untouched (pentest H-1).
         self._edges[key] = pair.with_channel_event(
             channel, from_did, to_did, w, v, at, revocable=revocable, visibility=visibility
         )
@@ -138,6 +147,7 @@ class TopologyStore:
                     revocable=revocable,
                     at=at,
                     visibility=visibility,
+                    raw_v=v if raw_v is None else raw_v,
                 )
             )
 
@@ -260,6 +270,21 @@ class TopologyStore:
         directional from the channel, so there is no per-kind dispatch to drift.
         Because updates are additive, subtracting a contribution's moment yields
         exactly the edge that would exist had the event never happened.
+
+        **This call is all-or-nothing-from-the-failure-point, and that is a known
+        trade rather than a designed property.** ``with_moment_subtracted`` raises if a
+        subtraction would leave a cell non-finite (pentest H-1, erasure half). The
+        exception propagates out of this loop, so contributions that sort *after* the
+        refusal are not erased — **including contributions on other edges of the same
+        subject** — and the count is lost with the exception rather than returned.
+        Since :meth:`ContributionLedger.revocable_contributions_of` is sorted, a retry
+        aborts at the same contribution, so the blockage is permanent until the
+        offending edge is cleared with :meth:`zero_revocable_bucket`. Reaching that
+        state needs a cell near the float ceiling, which the bounded tag path
+        (``w ≤ 1.0``, ``|v| ≤ 1.5``) cannot produce — it takes direct in-process calls.
+        Collecting failures and continuing, or returning ``(count, failures)``, is the
+        obvious repair and is deliberately not made here: it changes this method's
+        contract, which is wider than the release that added the guard.
         """
         erased = 0
         for c in self._ledger.revocable_contributions_of(subject_did):

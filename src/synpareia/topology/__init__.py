@@ -31,6 +31,11 @@ from synpareia.topology.aggregate import (
     transitive_author_weights,
 )
 from synpareia.topology.algorithms import path_familiarity, path_strength, shortest_path
+from synpareia.topology.events import (
+    TOPOLOGY_EVENT_BLOCK_TYPE,
+    build_interaction_tags,
+    build_topology_event,
+)
 from synpareia.topology.ledger import Contribution, ContributionLedger
 from synpareia.topology.model import (
     DEFAULT_VISIBILITY,
@@ -66,6 +71,9 @@ __all__ = [
     "NEGATIVE_VALENCE_WEIGHT",
     "SUPPORTED_TAG_VERSIONS",
     "THIRD_PARTY_VISIBLE",
+    "TOPOLOGY_EVENT_BLOCK_TYPE",
+    "build_interaction_tags",
+    "build_topology_event",
     "VALENCE_CHANNEL",
     "VISIBILITY_BILATERAL",
     "VISIBILITY_NETWORK_TRAVERSABLE",

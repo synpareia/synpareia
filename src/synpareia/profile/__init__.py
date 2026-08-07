@@ -26,9 +26,18 @@ mirrors the design doc:
 - ``ProfileClient.delete_history_version(...)`` — sigauth'd tombstone
 - ``ProfileClient.delete_profile(...)`` — sigauth'd full delete
 - ``ProfileClient.request_witness_anchor(...)`` — hash-only seal request
+- ``ProfileClient.submit_event(...)`` — POST a signed topology event
+- ``ProfileClient.get_reputation(...)`` — GET the asker-anchored aggregate
+
+The last two are new in 0.7.0, and the list above went out of date the
+moment they were added — a hand-maintained restatement of a set the
+class already owns. ``tests/unit/test_profile_init_docstring.py`` now
+asserts this list against ``ProfileClient``'s public methods, so the
+next addition fails a test instead of quietly leaving a gap here.
 
 Sync wrapper ``SyncProfileClient`` follows the same pattern as
-``SyncWitnessClient`` for callers in non-async contexts.
+``SyncWitnessClient`` for callers in non-async contexts, and exposes
+the same method set (also asserted by that test).
 """
 
 from __future__ import annotations
@@ -39,6 +48,7 @@ from synpareia.profile.card import (
     AgentCard,
     FirstContactFee,
     PersistenceOptIn,
+    ReputationConsent,
     SynpareiaExtensions,
     WellKnownPublicationPolicy,
     build_agent_card,
@@ -53,6 +63,7 @@ __all__ = [
     "AgentCard",
     "FirstContactFee",
     "PersistenceOptIn",
+    "ReputationConsent",
     "SynpareiaExtensions",
     "WellKnownPublicationPolicy",
     "build_agent_card",

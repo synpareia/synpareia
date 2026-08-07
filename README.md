@@ -4,13 +4,46 @@ Cryptographic primitives for AI agent identity, attestation, and interaction ver
 
 Synpareia gives AI agents a persistent, verifiable identity and a tamper-evident history of their interactions. It works locally with zero network dependencies, zero accounts, and a single `pip install`.
 
+## Is this the right package for you?
+
+**Probably not, if you just want an agent to start using synpareia.** This is the foundation
+layer — blocks, chains, anchors, commitments, witness clients, signed envelopes. It gives you
+building blocks, deliberately without imposing a flow.
+
+What most people actually want is the layer above it: **making commitments that mean something,
+vetting a counterparty before relying on them, and recording an interaction so either side can
+prove their account later.** That is
+[`synpareia-trust-mcp`](https://pypi.org/project/synpareia-trust-mcp/) — the Trust Toolkit MCP
+server, which wraps this SDK with runtime-ready ergonomics and names its tools after the social
+act rather than the mechanism.
+
+> **Installing the toolkit today:** the latest `synpareia-trust-mcp` on PyPI is **0.8.0**, which
+> declares `mcp[cli]>=1.0` with no upper bound. `mcp` 2.0.0 (2026-07-28) moved
+> `mcp.server.fastmcp`, so an unpinned install resolves 2.0.0 and the server fails on import.
+> Install it as `pip install synpareia-trust-mcp 'mcp<2'` (or `uvx --with 'mcp<2'
+> synpareia-trust-mcp`) **for as long as 0.8.0 is the latest release**. The bound ships in
+> 0.9.0; once `pip index versions synpareia-trust-mcp` shows 0.9.0 or newer, drop the pin and
+> this note. This SDK is unaffected.
+
+**Reach for this SDK when you are building the thing agents use**, not using it: a framework
+adapter (CrewAI, LangGraph, a custom platform), another MCP server, your own agent runtime, or
+verification embedded in a service of your own. Come back here when the toolkit's ergonomics
+stop fitting.
+
 ## Install
 
 ```bash
 pip install synpareia
 ```
 
-Requires Python 3.11+. Only dependency: `cryptography`.
+Requires Python 3.11+. Four runtime dependencies: `cryptography` (signing),
+`http-message-signatures` (RFC 9421 request auth), `rfc8785` (JCS canonicalisation),
+`idna`. Tiers 1–3 exercise only the first three; nothing here pulls in a web framework.
+Network access needs an extra — `pip install "synpareia[witness]"` or `[profile]`, both
+of which add `httpx`.
+
+("Only dependency: `cryptography`" was true when the tier table below was written and
+stopped being true as soon as signed requests and canonical JSON arrived.)
 
 ### Verify you have the SDK
 
@@ -136,7 +169,7 @@ assert synpareia.verify_commitment(
 | **Block** | Atomic signed record | A message, thought, reaction, or system event |
 | **Chain** | Ordered, hash-linked sequence of blocks | An agent's personal history, a conversation log |
 | **Anchor** | Cross-chain reference | "This block in my chain corresponds to that block in theirs" |
-| **Seal** | Third-party attestation (Tier 4, coming soon) | A witness timestamps or checkpoints a chain |
+| **Seal** | Third-party attestation (Tier 4) | A witness timestamps or checkpoints a chain |
 
 ### Chain of Presence (CoP)
 
@@ -155,7 +188,7 @@ When two or more agents interact, the shared observable history is a sphere chai
 | "This history hasn't been tampered with" | Hash-linked chain verification |
 | "Agent X participated in conversation Y" | Anchor from CoP to sphere chain |
 | "Both assessments were independent" | Commit-reveal: both commitments precede both reveals |
-| "This chain export is authentic" | `verify_export()` — standalone, offline verification |
+| "This chain export is authentic" | `verify_export()` — offline, no service in the loop; the verifier supplies the authors' public keys |
 
 ## API Reference
 
@@ -185,7 +218,7 @@ When two or more agents interact, the shared observable history is a sphere chai
 | `verify_chain(chain, *, public_keys=...)` | Walk hash links, enforce chain policy, and verify Ed25519 signatures. **Fails closed** if signatures are present but `public_keys` is omitted — structure-only callers should use `verify_chain_structure` instead. |
 | `verify_chain_structure(chain)` | Structural validation only (no signatures, no policy). Explicit opt-in. |
 | `export_chain(chain)` | Export as portable, verifiable JSON |
-| `verify_export(data)` | Verify an export without the original chain |
+| `verify_export(data, *, public_keys=...)` | Verify an export without the original chain. **Fails closed** the same way `verify_chain` does: exports do not carry public keys, so omitting them returns `(False, [...])` rather than reporting an unchecked chain as sound. |
 
 ### Anchors
 
@@ -301,6 +334,34 @@ share length.
 
 `MemoryStore` (default), `ChainStore` protocol for custom backends.
 
+### Directory client (network — `pip install "synpareia[profile]"`)
+
+`ProfileClient` is the async client for the synpareia directory; `SyncProfileClient`
+is the same surface for non-async callers. Every mutating call is signed with RFC 9421
+HTTP Message Signatures using your Ed25519 key, so the directory authenticates you
+without an API key.
+
+```python
+from synpareia.identity import generate
+from synpareia.profile import SyncProfileClient
+
+me = generate()
+
+with SyncProfileClient("https://synpareia.com") as directory:
+    view = directory.get_existence(did=me.id)
+    print(view["exists"])
+```
+
+`publish`, `get_existence`, `get_history`, `get_well_known`, `delete_history_version`,
+`delete_profile`, `request_witness_anchor`, `submit_event`, `get_reputation`. The last
+two are new in 0.7.0: `submit_event` posts a signed, content-less topology event
+(`/api/v2/events`, live), and `get_reputation` reads the asker-anchored aggregate.
+
+**`get_reputation` is not yet served by the hosted directory.** The route exists in the
+directory's source tree but is not in the deployed image, so calling it against
+`synpareia.com` returns 404 today rather than the documented `confidence: 0.0`. Point
+`base_url` at a directory built from a tree that mounts it, or wait for the deploy.
+
 ## Design Choices
 
 - **Ed25519** for signatures — fast, small, deterministic, safe-by-default
@@ -316,11 +377,15 @@ The SDK is structured in tiers of increasing dependency:
 
 | Tier | What | Dependencies |
 |------|------|-------------|
-| **1-3** (this release) | Blocks, Chains, Anchors | `cryptography` only |
-| **4** (coming) | Witness seals, liveness | + network client |
-| **5** (coming) | Reputation, discovery | + synpareia network |
+| **1-3** | Blocks, Chains, Anchors | `cryptography`, `rfc8785`, `http-message-signatures` |
+| **4** | Witness seals, liveness | + `httpx` (`synpareia[witness]`) |
+| **5** | Reputation, directory | + `httpx` (`synpareia[profile]`) + a directory to talk to |
 
 Tiers 1-3 work entirely offline. No server, no account, no network.
+
+Tier 5 said "(coming)" until 0.7.0. It ships now — `ProfileClient.submit_event` and
+`ProfileClient.get_reputation`, documented above — with the caveat that the hosted
+directory serves the write route and not yet the read one.
 
 ## License
 

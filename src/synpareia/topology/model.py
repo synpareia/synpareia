@@ -28,6 +28,7 @@ truth for erasure.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -55,10 +56,15 @@ _NON_REVOCABLE = "non_revocable"
 # may). It is a **cell-key dimension** so a visibility-filtered read serves only the
 # permitted classes without per-event recomputation — the §11.3 minimum-visibility
 # control (BI-3). Orthogonal to the revocable/non-revocable (erasure) bucket.
-# KNOWN GAP (audit D-11, pre-consumer): only *valence opinions* are visibility-
-# filtered today; the transitive familiarity walk (`transitive_author_weights`)
-# sums across all visibility classes, so a *served* aggregate could leak
-# bilateral-edge existence via reachability. Resolve before any consumer serves.
+#
+# The filter gates REACHABILITY as well as content. Filtering opinions alone was the
+# original design and was insufficient (audit D-11, closed in 0.7.0): the transitive
+# familiarity walk summed across all visibility classes, so a third-party asker could
+# reach an author whom only a bilateral edge connected them to — and that author's
+# presence in the served aggregate disclosed the bilateral edge's existence even
+# though their opinion was correctly filtered. The walk now reads through
+# `EdgePair.served_familiarity_visible`, and an edge with no visible backing is not
+# traversable. Edges incident to the ASKER stay unfiltered: a party may see their own.
 VISIBILITY_BILATERAL = "bilateral"
 VISIBILITY_NETWORK_TRAVERSABLE = "network_traversable"
 #: Fail-closed default: an event stays third-party-invisible (``bilateral``) unless
@@ -133,6 +139,53 @@ class Moment:
 _ZERO = Moment()
 # A cell key is (channel, direction, bucket, visibility).
 _CellKey = tuple[str, str, str, str]
+
+
+def _is_finite(m: Moment) -> bool:
+    """True if both sufficient statistics are finite — the property an accumulator cell
+    has to keep to stay erasable.
+
+    **This is a per-cell guard, and it is called at the two sites that write a cell:**
+    :meth:`EdgePair.with_channel_event` (the write path) and
+    :meth:`EdgePair.with_moment_subtracted` (the erasure path).
+
+    That it holds at *every* cell key — every ``(channel, direction, bucket, visibility)``
+    combination, on both guards — is not asserted here. It is tested, by
+    ``test_the_write_guard_holds_on_every_cell_key_axis`` and
+    ``test_the_erasure_guard_holds_on_every_cell_key_axis``. Three successive drafts of this
+    docstring each stated a completeness the code did not have, so the claim was moved to
+    something with an oracle: narrow either guard to one bucket, one direction, one channel or
+    one visibility class and those tests fail.
+
+    **What the guards do not cover**, because a per-cell check structurally cannot: a value
+    computed by *summing* cells. :meth:`EdgePair._bucket_moment` sums a cell over all
+    visibility classes and :meth:`EdgePair.served_moment` adds the two buckets, both through
+    ``Moment.__add__``, which is unguarded — so two writes that differ **in bucket or in
+    visibility** are each accepted while their sum is not finite. Channel and direction are
+    *not* summed across; every read filters to one of each.
+
+    The consequence is a read defect rather than an erasability one, and it is **not
+    uniformly loud** — the case a reader is most likely to guess wrong about serves a
+    perfectly ordinary-looking value. Which statistic overflowed decides which of three
+    things a caller sees, and that is pinned by
+    ``test_what_a_non_finite_cell_sum_actually_serves`` in
+    ``tests/unit/test_topology_overflow_erasure.py`` rather than enumerated here: the
+    enumeration used to be in this docstring, was copied into four other files, and the same
+    case was wrong in all five. The stored cells stay finite in every case, so
+    contribution-subtract still recovers the edge.
+
+    All of that is pre-existing — 0.6.x has no cell guard at all and behaves identically — and
+    it is tracked rather than fixed, because a third call site would be a third round of
+    enumerating sites and asserting the enumeration complete. The invariant belongs on
+    ``Moment`` itself, whose ``__post_init__`` would run on every construction including the
+    ones inside ``__add__`` and ``__sub__``; that is a wider behaviour change than this release
+    was scoped for. Derive the guarded set rather than trusting this paragraph — note the
+    command matches its own quotation here and in ``readtime.py``, so read the call sites out
+    of the hits rather than counting them::
+
+        grep -rn "_is_finite(" src/synpareia/topology/
+    """
+    return math.isfinite(m.sw) and math.isfinite(m.swv)
 
 
 def _is_negligible(m: Moment) -> bool:
@@ -228,9 +281,19 @@ class EdgePair:
         read passes only the classes it may see (``THIRD_PARTY_VISIBLE``); the asker's
         own/private edge uses the unrestricted :meth:`served_moment`.
 
-        Note this filter covers reads that go *through this method*; the transitive
-        familiarity walk does not yet use it (audit D-11) — see the module-level
-        KNOWN GAP note on the visibility constants."""
+        The valence read and the transitive familiarity walk both route through this
+        method (the walk via :meth:`served_familiarity_visible`), so for the *served
+        aggregate* the filter covers reachability as well as opinion — see
+        :func:`~synpareia.topology.aggregate.transitive_author_weights`.
+
+        **This is not the whole module.** :meth:`served_familiarity`,
+        :meth:`directional_view`, and the directory's ``find_path`` /
+        ``path_strength`` / ``neighbours`` / ``edges_for`` still read *unfiltered*.
+        That is correct for erasure and for a party's own view, but any FUTURE
+        third-party-facing consumer built on them reproduces the D-11 shape on a
+        different function — and ``find_path``'s own docstring already names a
+        planned launch consumer reading ``path_strength`` over familiarity. Filter at
+        the point of service, per consumer; do not assume this method covers it."""
         direction = self._direction(from_did, to_did)
         total = _ZERO
         for (ch, d, _b, vis), moment in self.moments.items():
@@ -243,6 +306,19 @@ class EdgePair:
     # channel, exposed for pathfinding (topology-function-contracts.md §4a).
     def served_familiarity(self, from_did: str, to_did: str) -> float:
         return self.served_moment(INTERACTION_CHANNEL, from_did, to_did).sw
+
+    def served_familiarity_visible(
+        self, from_did: str, to_did: str, visibilities: frozenset[str]
+    ) -> float:
+        """Familiarity restricted to the given visibility classes (§11.3 BI-3).
+
+        The walk-side counterpart to :meth:`served_moment_visible`. Needed because
+        filtering *opinions* is not sufficient: an unfiltered familiarity walk lets a
+        third-party asker reach an author only a bilateral edge connects them to, and
+        the author's contribution to the served aggregate then discloses that the
+        bilateral edge exists. Visibility has to gate **reachability**, not just
+        content."""
+        return self.served_moment_visible(INTERACTION_CHANNEL, from_did, to_did, visibilities).sw
 
     def revocable_familiarity(self, from_did: str, to_did: str) -> float:
         return self.revocable_moment(INTERACTION_CHANNEL, from_did, to_did).sw
@@ -303,6 +379,18 @@ class EdgePair:
         backing ``Σw``); ``record_co_interaction`` passes ``v=0``. ``visibility``
         defaults fail-closed to ``bilateral`` — the ingest promotes it to
         ``network_traversable`` only when may-deliver consent is present.
+
+        Raises ``ValueError`` if the result would leave any cell non-finite. Callers
+        validate ``w`` and ``v`` individually, but neither the ``w·v`` product nor the
+        **sum** the cell arrives at is visible to them, and both overflow from finite
+        arguments: ``w=1e308, v=1e308`` gives ``swv == inf`` on the first event, and two
+        ``w=1e308`` events give ``sw == inf`` by accumulation alone. An ``inf`` cell is
+        not a large number, it is an **unerasable** one — contribution-subtract erasure
+        computes ``inf - inf = nan``, :func:`_is_negligible` never fires, the cell is
+        never dropped, and the served magnitude is pinned where no honest event can move
+        it. The check lives here, at the one place the poisoned value is computed, so
+        every store that projects events through this method inherits it rather than
+        keeping its own copy of the guard (pentest H-1, SDK 0.7.0 publish round).
         """
         is_low = self._check(from_did, to_did)
         bucket = _REVOCABLE if revocable else _NON_REVOCABLE
@@ -316,6 +404,13 @@ class EdgePair:
         for direction in directions:
             key = (channel, direction, bucket, visibility)
             new_moments[key] = new_moments.get(key, _ZERO) + delta
+            if not _is_finite(new_moments[key]):
+                raise ValueError(
+                    f"event (channel={channel!r}, w={w!r}, v={v!r}) would leave the "
+                    f"accumulator non-finite at {key}; refused — an inf/nan cell is "
+                    "unerasable (contribution-subtract yields nan) and pins the "
+                    "served value"
+                )
         return replace(
             self,
             moments=new_moments,
@@ -337,7 +432,43 @@ class EdgePair:
         posture 1). Symmetric channels subtract from both directions; directional
         from ``from→to`` only. ``visibility`` selects the cell the event landed in
         (the contribution carries it). Buckets that hit empty are dropped to keep the
-        map sparse."""
+        map sparse.
+
+        Raises ``ValueError`` if the subtraction would leave a cell non-finite, for the
+        same reason :meth:`with_channel_event` does — and it is reachable here even when
+        every write was accepted, because a *partial sum* can stay finite while the
+        difference does not. Events ``+1.7e308``, ``-1.7e308``, ``+1.7e308`` give running
+        sums ``1.7e308, 0.0, 1.7e308``: all finite, all accepted. Erasing the middle one
+        computes ``1.7e308 - (-1.7e308) == inf``. Without this check the cell is poisoned
+        and :func:`_is_negligible` can never fire on it, so ``erase_contributions``
+        removes the ledger entry, counts the erasure, and reports **full success** while
+        leaving the value pinned — the precise outcome of pentest H-1, reached through
+        the sibling path the original fix did not cover.
+
+        Refusing is *louder* than the alternative, and the trade is not free — state it
+        rather than assert a winner. Raising here aborts the enclosing
+        ``TopologyStore.erase_contributions`` loop partway. Contributions already
+        subtracted stay subtracted and stay removed from the ledger; this one does not;
+        **and neither does any contribution that sorts after it, including contributions
+        on entirely different edges of the same subject.** Because the erasure index is
+        now sorted (deterministic by design), a retry aborts at exactly the same place,
+        so that blockage does not clear by itself. The erased count is lost with the
+        exception, so the caller cannot even tell how far it got.
+
+        Against that: without the check, ``erase_contributions`` completes, returns a
+        count, and reports full success while leaving the poisoned edge's value pinned
+        forever. So the refusal is better *on the edge it fires on* and worse *on the
+        subject's other edges*, which is a genuine trade and an open design question —
+        collecting failures and continuing, or returning ``(count, failures)``, would
+        take both halves. It is tracked, not settled here, because changing the erasure
+        contract is wider than this release's scope.
+
+        The operator's recourse for a cell that cannot be resolved by
+        contribution-subtract is the posture-3 fallback
+        (:meth:`with_revocable_bucket_zeroed` via ``TopologyStore.zero_revocable_bucket``),
+        which always works but over-erases the counterparty's revocable side — that
+        trade is the operator's to make, not this method's. It needs the DID pair, so
+        the refusal below carries it."""
         is_low = self._check(from_did, to_did)
         bucket = _REVOCABLE if revocable else _NON_REVOCABLE
         directions: tuple[str, ...]
@@ -349,6 +480,16 @@ class EdgePair:
         for direction in directions:
             key = (channel, direction, bucket, visibility)
             result = new_moments.get(key, _ZERO) - delta
+            if not _is_finite(result):
+                raise ValueError(
+                    f"erasing (channel={channel!r}, delta={delta!r}) would leave the "
+                    f"accumulator non-finite at {key}; refused — the cell would become "
+                    "unerasable and erase_contributions would report success without "
+                    "erasing. Use zero_revocable_bucket(from_did, to_did) (posture 3) "
+                    "if this edge must be cleared. The pair, in canonical order — "
+                    "zero_revocable_bucket normalises, so either argument order works: "
+                    f"did_low={self.did_low!r}, did_high={self.did_high!r}"
+                )
             if _is_negligible(result):
                 # snap a fully-cancelled cell to empty (float residual ≉ exact 0.0)
                 new_moments.pop(key, None)

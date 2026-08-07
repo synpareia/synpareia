@@ -112,13 +112,25 @@ def combine(a: SummaryStat, b: SummaryStat) -> SummaryStat:
     return SummaryStat(m, c)
 
 
-def _normalized_familiarity(store: TopologyReader, u: str, v: str) -> float:
+def _normalized_familiarity(
+    store: TopologyReader, u: str, v: str, visibilities: frozenset[str] | None
+) -> float:
     """Map the ``u``–``v`` edge's unbounded served familiarity ``Σw`` to a per-hop
-    trust in ``[0, 1)`` via saturation, so a path-product discounts with length."""
+    trust in ``[0, 1)`` via saturation, so a path-product discounts with length.
+
+    ``visibilities`` is the minimum-visibility filter (§11.3 BI-3): ``None`` reads
+    every class (the edge is the asker's own, and a party may see their own edge),
+    a frozenset restricts to those classes. A filtered edge with no visible backing
+    returns ``0.0``, which the walk treats as *not traversable* — so visibility gates
+    reachability, not merely the value carried along it."""
     pair = store.get_pair(u, v)
     if pair is None:
         return 0.0
-    fam = pair.served_familiarity(u, v)
+    fam = (
+        pair.served_familiarity(u, v)
+        if visibilities is None
+        else pair.served_familiarity_visible(u, v, visibilities)
+    )
     if fam <= 0.0:
         return 0.0
     return fam / (fam + FAMILIARITY_SATURATION)
@@ -128,6 +140,7 @@ def transitive_author_weights(
     store: TopologyReader,
     asker: str,
     *,
+    visibilities: frozenset[str] | None,
     alpha: float = DEFAULT_ALPHA,
     max_hops: int = DEFAULT_MAX_HOPS,
 ) -> dict[str, float]:
@@ -140,6 +153,20 @@ def transitive_author_weights(
     found by ``max_hops`` rounds of max-relaxation. Deterministic (sorted iteration).
     Excludes the asker; drops negligible weights. ``α = 1`` ⇒ only direct neighbours
     survive (the transitive term is zeroed).
+
+    ``visibilities`` is the minimum-visibility filter (§11.3 BI-3) and is **required,
+    with no default** — deliberately. A default would be fail-*open*: a future caller
+    serving a third party who simply omitted the argument would leak, silently, and
+    that is the defect class this control exists to close. Pass ``None`` to state
+    explicitly that no gate applies (a party reading their own graph); pass
+    ``THIRD_PARTY_VISIBLE`` to serve an asker who is not a party.
+
+    **The filter is not uniform across the walk.** Edges incident to the asker are
+    read unfiltered — the asker is a party to their own edges and already knows they
+    exist, so gating them would wrongly drop the asker's own bilateral relationships
+    out of their own trust computation. Every edge beyond the first hop is filtered.
+    This mirrors the asymmetry :func:`aggregate_reputation` already applies to
+    opinions (the asker's private valence is ungated; third-party valence is not).
 
     ``alpha`` must be in ``[0, 1]`` — a hard correctness invariant, not merely the
     ratified ``α ≥ 0.5`` tuning floor. ``α < 0`` would make ``(1-α) > 1``, *amplifying*
@@ -162,10 +189,14 @@ def transitive_author_weights(
                 continue
             hop_factor = (1.0 - alpha) if hops[u] >= 1 else 1.0
             base = weight[u]
+            # The asker is a party to their own edges, so hop 1 reads every class;
+            # every later hop is gated. `v == asker` is skipped below, so `u == asker`
+            # is exactly the "edge incident to the asker" case.
+            hop_visibilities = None if u == asker else visibilities
             for v in sorted(store.neighbours(u)):
                 if v == asker:
                     continue
-                nf = _normalized_familiarity(store, u, v)
+                nf = _normalized_familiarity(store, u, v, hop_visibilities)
                 if nf <= 0.0:
                     continue
                 cand = base * nf * hop_factor
@@ -220,7 +251,13 @@ def aggregate_reputation(
     ``subject``. The result is a collapsed :class:`SummaryStat` — no author or path
     identity leaves this function.
     """
-    weights = transitive_author_weights(store, asker, alpha=alpha, max_hops=max_hops)
+    # Third-party read: the walk is visibility-gated beyond the asker's own hop, so a
+    # bilateral edge cannot make an author *reachable*. Filtering opinions alone was
+    # not sufficient — an author reached only via a bilateral edge discloses that the
+    # edge exists merely by contributing (resolves audit D-11).
+    weights = transitive_author_weights(
+        store, asker, visibilities=THIRD_PARTY_VISIBLE, alpha=alpha, max_hops=max_hops
+    )
 
     num = 0.0  # Σ w(A,Z) · c_Z · m_Z
     den = 0.0  # Σ w(A,Z) · c_Z   (trust-discounted effective backing)
@@ -229,10 +266,6 @@ def aggregate_reputation(
             continue  # an agent's self-edge is not an opinion about itself
         # third-party read: only events the author made network-traversable contribute
         # (minimum-visibility, §11.3 BI-3) — a bilateral opinion never reaches the asker.
-        # KNOWN GAP (D-11): `transitive_author_weights` is NOT visibility-filtered —
-        # bilateral familiarity still shapes w(asker, z). Fine for private/local use;
-        # blocks serving this aggregate to third parties until resolved (see the
-        # module-level KNOWN GAP note in model.py).
         opinion = _valence_summary(store, z, subject, visibilities=THIRD_PARTY_VISIBLE)
         if opinion.confidence <= _EPS:
             continue

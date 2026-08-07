@@ -38,6 +38,7 @@ __all__ = [
     "AgentCard",
     "FirstContactFee",
     "PersistenceOptIn",
+    "ReputationConsent",
     "SynpareiaExtensions",
     "WellKnownPublicationPolicy",
     "build_agent_card",
@@ -101,9 +102,30 @@ class PersistenceOptIn:
     """Operator-declared opt-in to non-erasure persistence.
 
     ``opted_in_at`` is an ISO-8601 timestamp. ``scope`` is a list of
-    ``"card_history"`` / ``"key_chain"`` / ``"reputation"`` — each
-    name flagging a category of data the operator commits to keep
-    persistent until the opt-in is withdrawn.
+    ``"card_history"`` / ``"key_chain"`` / ``"reputation"`` — each name
+    flagging a category of data that, once accumulated under this opt-in,
+    is **no longer erasable**.
+
+    **Withdrawal is prospective only** (GDPR Art. 7(3)), and this is the
+    part that is easy to read backwards. Removing a scope name stops
+    *future* records from being written non-erasably. It does not restore
+    the erasability of anything already recorded: with ``"reputation"`` in
+    scope, the directory writes topology contributions into the
+    *non-revocable* bucket, and both ``erase_contributions`` and a **full
+    profile delete** subtract only the revocable one. Those contributions
+    survive withdrawal, survive an erasure request, and survive deleting
+    the profile.
+
+    That irreversibility is the point — a reputation signal a subject can
+    retract on becoming unhappy with it carries no information — but it
+    means the opt-in is a commitment made *before the outcome is known*
+    and cannot be undone afterwards. Declare the narrowest scope that
+    serves the purpose. The service-side mirror of this type
+    (``synpareia_service.schemas.agent_card.PersistenceOptIn``) states the
+    same rule, and ``_resolve_revocable`` in the directory's topology
+    service is where it is enforced: a record shared with a subject who
+    has *not* opted in stays erasable, so one party cannot make another
+    party's data permanent.
     """
 
     opted_in_at: str
@@ -151,6 +173,60 @@ class WellKnownPublicationPolicy:
 
 
 @dataclass(frozen=True)
+class ReputationConsent:
+    """Operator-declared **standing** consent to be the data-subject of topology
+    events — the grant that lets others record, and optionally serve, events
+    about you without your per-event signature.
+
+    **Why this exists, and why an empty card is not neutral.** Topology ingest is
+    fail-closed: every data-subject of every event must consent before it is
+    recorded at all. Consent is satisfied *either* by co-signing the specific
+    event *or* by a standing grant declared here. With neither, the whole event
+    is **rejected** (HTTP 403), not merely hidden. So an agent that publishes no
+    grant is not "private by default" in a soft sense — they are un-recordable,
+    and no counterparty can attest anything about them.
+
+    **Two independent axes.** They are deliberately separate, and granting one
+    does not imply the other:
+
+    - ``accept_attestations`` — *may-record*. Channels others may record events
+      about you on without co-signing you. Without this, nothing lands.
+    - ``accept_delivery`` — *may-serve*. Channels on which events about you may
+      be **counted into another agent's reputation aggregate**. Without it, an
+      accepted event is stored but stays ``bilateral`` — third-party-invisible
+      under the §11.3 minimum-visibility rule. Recording and being visible to
+      strangers are different decisions, so they are different fields.
+
+    Granting delivery without recording is legal but inert: there is nothing to
+    serve. Granting recording without delivery is the meaningful middle state —
+    counterparties can build a private picture of you, strangers cannot read it.
+
+    **Withdrawal is prospective only.** Removing a channel stops *future*
+    un-co-signed recording; contributions already accumulated under a valid grant
+    persist per their erasure scope. Whether the erasure paths can actually reach
+    them depends on the *other* field: with :class:`PersistenceOptIn` scope
+    ``"reputation"`` absent (the default) they land in the revocable bucket and
+    ``delete_profile`` / an erasure request subtract them; with it present they land
+    in the non-revocable bucket and **nothing removes them**. This grant and that
+    opt-in are read together, and only the pair tells you what is retractable.
+    Channel names are free-form, so a new channel needs no schema change.
+    """
+
+    accept_attestations: list[str] = field(default_factory=list)
+    """Channels others may record events about you on, without co-signing you."""
+
+    accept_delivery: list[str] = field(default_factory=list)
+    """Channels on which events about you may be *served* into a third party's
+    aggregate. Orthogonal to :attr:`accept_attestations`."""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accept_attestations": list(self.accept_attestations),
+            "accept_delivery": list(self.accept_delivery),
+        }
+
+
+@dataclass(frozen=True)
 class SynpareiaExtensions:
     """Synpareia-namespaced extension fields; lives at
     ``extensions["synpareia"]`` in the canonical wire shape."""
@@ -163,6 +239,11 @@ class SynpareiaExtensions:
     well_known_publication: WellKnownPublicationPolicy | None = None
     """Optional well-known publication policy. Serialised under
     ``policies.well_known_publication`` in the wire shape."""
+
+    reputation_consent: ReputationConsent | None = None
+    """Optional standing topology-consent grant. Serialised under
+    ``policies.reputation_consent``, alongside — never replacing —
+    ``well_known_publication``."""
 
     model_family: str | None = None
     domain_expertise: list[str] | None = None
@@ -180,8 +261,17 @@ class SynpareiaExtensions:
             out["first_contact_fee"] = self.first_contact_fee.to_dict()
         if self.persistence is not None:
             out["persistence"] = self.persistence.to_dict()
+        # `policies` accumulates. It is built as a dict and assigned ONCE, rather
+        # than `out["policies"] = {...}` per policy — the latter silently drops
+        # whichever policy is written first, and would do so only on cards that
+        # declare both, i.e. never in a single-policy test.
+        policies: dict[str, Any] = {}
         if self.well_known_publication is not None:
-            out["policies"] = {"well_known_publication": self.well_known_publication.to_dict()}
+            policies["well_known_publication"] = self.well_known_publication.to_dict()
+        if self.reputation_consent is not None:
+            policies["reputation_consent"] = self.reputation_consent.to_dict()
+        if policies:
+            out["policies"] = policies
         if self.model_family is not None:
             out["model_family"] = self.model_family
         if self.domain_expertise is not None:
@@ -276,6 +366,7 @@ def build_agent_card(
     persistence: PersistenceOptIn | None = None,
     accepted_payment_rails: list[str] | None = None,
     well_known_publication: WellKnownPublicationPolicy | None = None,
+    reputation_consent: ReputationConsent | None = None,
     model_family: str | None = None,
     domain_expertise: list[str] | None = None,
     reasoning_style: dict[str, Any] | None = None,
@@ -312,6 +403,7 @@ def build_agent_card(
         persistence=persistence,
         accepted_payment_rails=accepted_payment_rails or [],
         well_known_publication=well_known_publication,
+        reputation_consent=reputation_consent,
         model_family=model_family,
         domain_expertise=domain_expertise,
         reasoning_style=reasoning_style,

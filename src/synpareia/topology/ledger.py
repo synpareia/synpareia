@@ -21,7 +21,7 @@ the entry from every subject's index so erasure stays idempotent across subjects
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .model import DEFAULT_VISIBILITY
@@ -30,6 +30,26 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from .model import Moment
+
+#: ``tag_schema_version`` for a contribution written by calling a primitive directly
+#: rather than through tag-mapped ingest: no versioned tag payload produced it, so
+#: there is no version to name. A sentinel, not a version — it keeps the field always
+#: populated (a contribution can never fail to say where its numbers came from)
+#: without pretending a schema applied.
+DIRECT_WRITE_SCHEMA_VERSION = "direct"
+
+#: ``tag_schema_version`` for a contribution whose producing event is already gone, so
+#: the version cannot be recovered. Distinct from ``direct``: that one means "no mapping
+#: applied", this one means "a mapping applied and we can no longer say which". Written
+#: only when back-filling rows that predate this field; never by a live write path.
+UNRECOVERABLE_SCHEMA_VERSION = "unknown"
+
+#: Versions under which ``Contribution.raw_v`` is a trustworthy pre-transform value.
+#: Outside this set the field holds whatever could be recovered, which may be the
+#: POST-transform value — a recompute must check the version before using ``raw_v``.
+#: This is the single definition; every other layer reads it rather than restating
+#: the strings, so they cannot drift apart.
+RAW_V_TRUSTWORTHY_VERSIONS = frozenset({"1", DIRECT_WRITE_SCHEMA_VERSION})
 
 
 @dataclass(frozen=True)
@@ -46,6 +66,21 @@ class Contribution:
     landed in (``bilateral`` / ``network_traversable``) — carried so erasure
     subtracts from the exact cell the event added to (the accumulator is keyed by
     visibility, ``model._CellKey``).
+
+    ``tag_schema_version`` and ``raw_v`` are the contribution's **provenance**
+    (erasure-design §9 rule 6): which tag-mapping version produced ``delta``, and the
+    value before that version's transform. They are carried so a contribution stays
+    interpretable without the event log — the two have independent lifecycles under
+    contribution-granular erasure, so the log row may be gone while this one survives.
+
+    Three vocabularies for ``tag_schema_version``, and they are not interchangeable:
+    a real version (``"1"``); :data:`DIRECT_WRITE_SCHEMA_VERSION`, where no mapping was
+    involved and ``raw_v`` is the value as passed; and
+    :data:`UNRECOVERABLE_SCHEMA_VERSION`, set only on back-filled rows, where
+    ``raw_v`` may be the POST-transform value. **Check the version against
+    :data:`RAW_V_TRUSTWORTHY_VERSIONS` before using ``raw_v``** — it is not
+    self-validating, and a recompute that skips the check will silently double-apply a
+    transform on the recovered rows.
     """
 
     event_hash: str
@@ -57,6 +92,11 @@ class Contribution:
     revocable: bool
     at: float
     visibility: str = DEFAULT_VISIBILITY
+    tag_schema_version: str = DIRECT_WRITE_SCHEMA_VERSION
+    # No default: a contribution that silently records raw_v=0.0 is asserting the
+    # author said "neutral", which is a false provenance claim and worse than the
+    # absence this field replaced. Every construction site must state it.
+    raw_v: float = field(kw_only=True)
 
 
 class ContributionLedger:
@@ -96,12 +136,50 @@ class ContributionLedger:
 
     def revocable_contributions_of(self, subject_did: str) -> list[Contribution]:
         """All *revocable* contributions a subject may erase (Art. 17). The
-        non-revocable bucket is deliberately excluded — it survives erasure."""
-        return [
-            self._entries[h]
-            for h in self._by_subject.get(subject_did, set())
-            if self._entries[h].revocable
-        ]
+        non-revocable bucket is deliberately excluded — it survives erasure.
+
+        Returned in **sorted ``event_hash`` order**, not raw set order. ``_by_subject``
+        maps to a ``set`` of hash strings, whose iteration order varies with
+        ``PYTHONHASHSEED``, and the consumer (``TopologyStore.erase_contributions``)
+        subtracts in the order it receives — so before this sort the *sequence of
+        partial differences* differed between processes on identical data. That is not
+        cosmetic: subtraction order decides whether an intermediate result overflows,
+        so the same erasure request could succeed on one run and raise on the next.
+
+        That last sentence is a measurement, not an intuition, and it is specific to one
+        scenario — three revocable valence contributions on one edge under the hashes
+        ``e1``/``e2``/``e3``, values ``+1.7e308, -1.7e308, +1.7e308``, erased by subject.
+        With the sort below removed, that scenario came out clean on seeds 0 and 2–7 and
+        refused on seed 1::
+
+            for s in $(seq 0 7); do PYTHONHASHSEED=$s uv run python <the scenario>; done
+
+        Do not read "1 in 8" as a rate: it is one scenario over eight seeds, the split
+        depends entirely on those three hash strings, and CPython's set iteration is not
+        a uniform permutation. The point is only that the outcome moved with the seed.
+        The key is ``event_hash`` rather than ``at`` because only ``event_hash`` gives a
+        *total* order: it is this ledger's dict key, so it is unique by construction,
+        while ``at`` is a caller-supplied float that two events can share — and a sort
+        with ties leaves the tied run back in set order, which is the whole defect. It
+        is not chosen for meaning: hash order is arbitrary with respect to time, so this
+        buys reproducibility, not a sensible erasure sequence. If a later slice needs
+        both, sort on ``(at, event_hash)`` — but validate ``at`` first. It is unvalidated
+        caller input today (``update_valence(at=float("nan"))`` is accepted and stored),
+        and a NaN key makes ``sorted`` not a total order, which reintroduces exactly the
+        nondeterminism this sort exists to remove. Note also that chronological order is
+        not merely a different order but a *less overflow-prone* one on the canonical
+        ``+big, -big, +big`` scenario, so the change is behavioural, not cosmetic. ``edges_for`` in
+        ``store.py`` already sorts its neighbour keys for the same class of reason;
+        this index was the remaining unsorted one, and it is the one where order
+        changes the arithmetic rather than only the tie-break."""
+        return sorted(
+            (
+                self._entries[h]
+                for h in self._by_subject.get(subject_did, set())
+                if self._entries[h].revocable
+            ),
+            key=lambda c: c.event_hash,
+        )
 
     def revocable_for_pair(self, from_did: str, to_did: str) -> Iterable[Contribution]:
         """All revocable contributions touching the edge between two DIDs
