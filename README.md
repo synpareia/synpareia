@@ -17,14 +17,6 @@ prove their account later.** That is
 server, which wraps this SDK with runtime-ready ergonomics and names its tools after the social
 act rather than the mechanism.
 
-> **Installing the toolkit today:** the latest `synpareia-trust-mcp` on PyPI is **0.8.0**, which
-> declares `mcp[cli]>=1.0` with no upper bound. `mcp` 2.0.0 (2026-07-28) moved
-> `mcp.server.fastmcp`, so an unpinned install resolves 2.0.0 and the server fails on import.
-> Install it as `pip install synpareia-trust-mcp 'mcp<2'` (or `uvx --with 'mcp<2'
-> synpareia-trust-mcp`) **for as long as 0.8.0 is the latest release**. The bound ships in
-> 0.9.0; once `pip index versions synpareia-trust-mcp` shows 0.9.0 or newer, drop the pin and
-> this note. This SDK is unaffected.
-
 **Reach for this SDK when you are building the thing agents use**, not using it: a framework
 adapter (CrewAI, LangGraph, a custom platform), another MCP server, your own agent runtime, or
 verification embedded in a service of your own. Come back here when the toolkit's ergonomics
@@ -49,6 +41,7 @@ stopped being true as soon as signed requests and canonical JSON arrived.)
 
 ```python
 import synpareia
+
 assert synpareia.__version__ >= "0.2.0"
 assert hasattr(synpareia, "generate"), "you have a different 'synpareia' in your venv"
 ```

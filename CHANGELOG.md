@@ -5,6 +5,46 @@ All notable changes to the synpareia SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.8.0] - not yet released (prepared 2026-12-30)
+
+### Added
+
+- **`synpareia.proposal_transport`: the wire format for passing a `BlockProposal` between
+  parties.** It encodes a proposal as one self-contained string that travels over any
+  channel the parties already share (mailbox, A2A payload, MCP tool result, email). Carried
+  public keys are rehashed against their self-certifying DIDs on decode, so no directory or
+  network is needed. Decoding never verifies signatures; call `verify_proposal` for that.
+  The Trust MCP's co-signing tools (0.10.0) depend on this module.
+
+### Fixed
+
+- **Signing works on a fresh install again.** The dependency on `http-message-signatures`
+  had no upper bound, and its 3.x line refuses to sign when a `Content-Digest` header is
+  already present unless the caller passes a new flag. A fresh install of 0.7.0 therefore
+  resolves 3.1.0, and `sign_request` (every signed directory read and write) fails with
+  "Content-Digest is already present". The 2.1 and 2.2 lines sign, but report an unknown
+  key as `signature_invalid` instead of `unknown_keyid`. 0.8.0 caps the dependency at
+  `<2.1`, the line the lockfiles test. If you are on 0.7.0, pin
+  `http-message-signatures<2.1` yourself until you can upgrade.
+
+### Added
+
+- **`ProfileClient` / `SyncProfileClient` accept `transport=`** — an optional
+  `httpx.AsyncBaseTransport`, so callers can mount the client on a service app
+  (`httpx.ASGITransport`) or record its constructed requests in tests. `None`
+  (the default) keeps normal network behaviour; the published wire behaviour is
+  unchanged.
+
+### Changed
+
+- **`get_reputation`'s "not yet served by the hosted directory" warning is
+  retired** — the hosted directory has served `GET /api/v2/reputation/{did}`
+  since its 2026-08-19 deploy (verified live: unsigned GET answers 401
+  `signature_missing`, not 404). A 404 from this call now indicates a directory
+  built before the route existed.
+
 ## [0.7.0] - 2026-08-07
 
 Closes the §11.3 minimum-visibility control (BI-3) — the delivery-slice

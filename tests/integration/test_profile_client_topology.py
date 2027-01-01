@@ -37,7 +37,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
@@ -47,6 +47,14 @@ from fastapi import FastAPI, HTTPException, Request
 from synpareia.auth.rfc9421 import verify_request
 from synpareia.identity import generate
 from synpareia.profile import ProfileClient
+
+if TYPE_CHECKING:
+    # `FastAPI`/`Request` above must stay at module level — the docstring says why, and it is
+    # a real constraint. This import is NOT in that class: it annotates a pytest_asyncio
+    # fixture rather than a FastAPI route handler, so the resolution path the docstring
+    # describes does not run over it. Checked the way that constraint deserves — by running
+    # the file with the import moved, not by reasoning about it: the suite is green.
+    from collections.abc import AsyncIterator
 
 
 def _make_stub_directory() -> tuple[Any, dict[str, Any]]:
@@ -130,16 +138,18 @@ def _client_for(app: Any) -> Any:
     from httpx import ASGITransport, AsyncClient
 
     client = ProfileClient.__new__(ProfileClient)
-    client._base_url = "http://stub"  # type: ignore[attr-defined]
-    client._access_token = None  # type: ignore[attr-defined]
-    client._client = AsyncClient(  # type: ignore[attr-defined]
-        transport=ASGITransport(app=app), base_url="http://stub"
-    )
+    client._base_url = "http://stub"
+    client._access_token = None
+    client._client = AsyncClient(transport=ASGITransport(app=app), base_url="http://stub")
     return client
 
 
+#: What `stub_and_client` yields: the live client and the stub directory's mutable state.
+_StubAndClient = tuple[ProfileClient, dict[str, Any]]
+
+
 @pytest_asyncio.fixture
-async def stub_and_client():
+async def stub_and_client() -> AsyncIterator[_StubAndClient]:
     app, state = _make_stub_directory()
     client = _client_for(app)
     yield client, state
@@ -167,7 +177,9 @@ def _identity(state: dict[str, Any]) -> Any:
 
 class TestSubmitEvent:
     @pytest.mark.asyncio
-    async def test_the_event_is_posted_and_signed_as_its_own_author(self, stub_and_client) -> None:
+    async def test_the_event_is_posted_and_signed_as_its_own_author(
+        self, stub_and_client: _StubAndClient
+    ) -> None:
         """The ingest endpoint requires submitter == author. A signature under
         any other keyid proves someone is replaying an event they did not write,
         so binding `keyid` to the envelope's `author_did` is the property."""
@@ -195,7 +207,7 @@ class TestSubmitEvent:
 class TestGetReputation:
     @pytest.mark.asyncio
     async def test_the_read_is_anchored_on_the_asker_and_names_the_subject(
-        self, stub_and_client
+        self, stub_and_client: _StubAndClient
     ) -> None:
         """Anchoring is the whole design: the walk runs outward from the asker.
         Swapping the two DIDs returns well-formed numbers about the wrong
@@ -219,7 +231,7 @@ class TestGetReputation:
 
     @pytest.mark.asyncio
     async def test_two_reads_of_the_same_pair_carry_different_nonces(
-        self, stub_and_client
+        self, stub_and_client: _StubAndClient
     ) -> None:
         """THE control for the fresh-nonce lines.
 
@@ -249,7 +261,7 @@ class TestGetReputation:
 
     @pytest.mark.asyncio
     async def test_a_confidence_of_zero_is_passed_through_not_swallowed(
-        self, stub_and_client
+        self, stub_and_client: _StubAndClient
     ) -> None:
         """`{magnitude: 0.0, confidence: 0.0}` means 'no report', and a client
         that dropped falsy fields would turn that into 'no answer' — a different
@@ -366,7 +378,7 @@ class TestTheStubActuallyVerifies:
         assert "content_digest_mismatch" in codes or "signature_invalid" in codes, codes
 
     @pytest.mark.asyncio
-    async def test_an_unpublished_key_is_refused(self, stub_and_client) -> None:
+    async def test_an_unpublished_key_is_refused(self, stub_and_client: _StubAndClient) -> None:
         """`generate()` without `_identity()` — an author the directory has never seen.
 
         This is the one case that would fire if `_identity` stopped registering, so it
