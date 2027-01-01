@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "synpareia"
-version = "0.7.0"
+version = "0.8.0"
 description = "Cryptographic primitives for AI agent identity, attestation, and interaction verification"
 readme = "README.md"
 license = "Apache-2.0"
@@ -19,7 +19,17 @@ dependencies = [
     # did for a while: PyPI's latest stayed 0.6.0 (floor >=42.0) for ~6 weeks after the
     # 48.0.1 bump. 0.7.0 is the release that finally carries both. No 0.6.1 on PyPI.
     "cryptography>=50.0.0",
-    "http-message-signatures>=2.0",
+    # Capped to the 2.0 line, the one the locks test. Two later lines break us, both
+    # reproduced offline on 2026-12-30 against a fresh install:
+    # - 3.x refuses to sign when a Content-Digest header is already present unless the
+    #   caller passes use_existing_digest=True, so `sign_request` fails on every call.
+    #   A fresh install of SDK 0.7.0 resolves 3.1.0 and cannot sign at all.
+    # - 2.1 and 2.2 still sign and still refuse bad signatures, but report an unknown
+    #   keyid as `signature_invalid` rather than `unknown_keyid`, which breaks the
+    #   structured error the directory and the MCP report.
+    # Lift the cap only with code that handles the newer behaviour, and a test run
+    # against that version.
+    "http-message-signatures>=2.0,<2.1",
     "rfc8785>=0.1.4",
     "idna>=3.15",  # security floor — PYSEC-2026-215 (3.11→3.15); transitive via httpx (witness/profile extras)
 ]
@@ -47,6 +57,19 @@ dev = [
     "ruff>=0.9",
     "mypy>=1.10",
     "httpx>=0.27",
+    # The weekly dep-audit workflow runs `uv run pip-audit` inside this
+    # product's synced venv (.github/workflows/dep-audit.yml), so the tool
+    # must be a declared dev dep. From 2026-08-03 to 2026-08-24 it was not:
+    # `uv run` found no such command, pip-audit.json came out 0 bytes, and
+    # the product's dependency posture was UNKNOWN while the job stayed
+    # green (#535). Dev-only -- not in the published wheel.
+    "pip-audit>=2.7",
+    # pip-audit's own chain sits in the audited venv and must itself clear
+    # the audit: cachecontrol -> msgpack (>=1.2.1 clears GHSA-6v7p-g79w-8964),
+    # pip-api -> pip (>=26.2 clears PYSEC-2026-3721). Mirrors the root
+    # pyproject's identical pins.
+    "msgpack>=1.2.1",
+    "pip>=26.2",
     "fastapi>=0.115",
     # Transitive via fastapi (dev/test only — not in the published wheel).
     # >=1.3.1 closes CVE-2026-54282/54283 so the dev-env audit stays clean.

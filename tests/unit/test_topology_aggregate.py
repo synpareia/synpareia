@@ -269,9 +269,7 @@ def test_bilateral_opinion_still_erasable_and_invisible() -> None:
     # invisible to A regardless
     assert aggregate_reputation(store, A, X) == SummaryStat(0.0, 0.0)
     # but X can still erase it (raw served read sees it; erasure subtracts the cell)
-    assert store.get_served_edge(B, X)[1] == pytest.approx(
-        0.9
-    )  # raw read sees all  # type: ignore[index]
+    assert store.get_served_edge(B, X)[1] == pytest.approx(0.9)  # raw read sees all  # type: ignore[index]
     store.erase_contributions(X)
     assert store.get_served_edge(B, X) is None or store.get_served_edge(B, X)[1] == pytest.approx(
         0.0

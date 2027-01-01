@@ -24,7 +24,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -84,9 +84,28 @@ class _StubWitness(BaseHTTPRequestHandler):
         """Silence the stub's stderr access log."""
 
 
-class _CountingServer(HTTPServer):
-    """Counts accepted TCP connections, so a test can prove keep-alive really happened."""
+class _CountingServer(ThreadingHTTPServer):
+    """Counts accepted TCP connections, so a test can prove keep-alive really happened.
 
+    THREADED, and that is load-bearing rather than incidental — it was a plain `HTTPServer`
+    until #401. A single-threaded server handles one connection at a time, and this file
+    deliberately switches on HTTP/1.1 keep-alive, so a client that dies mid-test leaves its
+    connection open and the handler thread parked inside it. `shutdown()` then blocks
+    forever waiting for a serve_forever loop that will never come back round, and the
+    fixture's teardown converts *any* failure in these tests into an infinite hang — no
+    traceback, no failure line, just a run that never ends.
+
+    That is the worst available failure mode: it destroys the signal of the very test it is
+    teardown for. The identical hazard is documented in the sibling
+    `tests/integration/test_profile_client_sync_loop.py`, whose `_Server` has been threaded
+    from the start; the lesson simply was not carried across when this file was written.
+
+    Counting is unaffected by the change: `process_request` still fires once per accepted
+    connection, so the keep-alive control below still reads 1 for 3 requests.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
     connections = 0
 
     def process_request(self, request, client_address):  # type: ignore[no-untyped-def]
@@ -105,6 +124,8 @@ def witness():
     finally:
         server.shutdown()
         server.server_close()
+        # Bounded. A join with no timeout is the same unbounded wait one layer out.
+        thread.join(timeout=5)
 
 
 @pytest.fixture

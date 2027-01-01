@@ -494,7 +494,8 @@ def test_ordinary_erasure_still_works_and_still_drops_the_cell() -> None:
     familiarity, valence = store.get_edge(A, B)  # type: ignore[misc]
     assert (familiarity, valence) == (0.0, 0.0)
     # Fully-cancelled cells are dropped, not left as machine-epsilon residue.
-    pair = store._edges[tuple(sorted((A, B)))]
+    lo, hi = sorted((A, B))
+    pair = store._edges[(lo, hi)]
     assert pair.moments == {}
 
 

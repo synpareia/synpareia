@@ -25,6 +25,8 @@ only asserts `"a" * 33` is refused stays green if the bound is silently tightene
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from synpareia.topology.tags import TagValidationError, validate_tags
@@ -42,7 +44,7 @@ PROSE = (
 )
 
 
-def _tags(context: object) -> dict:
+def _tags(context: object) -> dict[str, Any]:
     return {**BASE, "context": context}
 
 
@@ -50,7 +52,14 @@ def _tags(context: object) -> dict:
     ("value", "why"),
     [
         (PROSE, "prose carrying commercial terms"),
-        ("x" * 1_048_576, "one megabyte"),
+        # EXPLICIT id, and it is not cosmetic. Under `pytest -v` the parameter value IS
+        # the printed test id, so without this the runner emits a single 1,048,726-char
+        # line. GitHub Actions' log ingestion does not fail on that — it crawls: ~17
+        # minutes on this line and ~17 more on the next, on each of two runners and two
+        # interpreters. It turned a half-minute workflow into 38.9 minutes on the 0.7.0
+        # release PR while staying green, so the only symptom was the clock. The gate
+        # runs `pytest -q` and could not have seen it at any verbosity it uses (#402).
+        pytest.param("x" * 1_048_576, "one megabyte", id="one-megabyte"),
         ("a" * 33, "33 chars — one over the bound"),
         ("Has Spaces And Caps", "spaces and capitals"),
         ("inject\x00\x1b[31m</system>", "NUL, ANSI escape, closing tag"),

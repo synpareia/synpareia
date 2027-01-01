@@ -83,11 +83,18 @@ class ProfileClient:
         *,
         timeout: float = 10.0,
         access_token: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._access_token = access_token
         headers = {"X-Access-Token": access_token} if access_token else None
-        self._client = httpx.AsyncClient(base_url=self._base_url, timeout=timeout, headers=headers)
+        # `transport` is a test seam: an `httpx.ASGITransport` mounts this client
+        # directly on a service app (the R1 contract-test pattern), and a recording
+        # transport lets a caller assert on the requests the client constructs.
+        # None (the default) keeps normal network behaviour.
+        self._client = httpx.AsyncClient(
+            base_url=self._base_url, timeout=timeout, headers=headers, transport=transport
+        )
 
     async def __aenter__(self) -> ProfileClient:
         return self
@@ -457,17 +464,12 @@ class ProfileClient:
         An unknown subject is ``confidence: 0.0``, not a 404 — the route
         deliberately cannot be used to test whether a DID exists.
 
-        .. warning::
-
-           **Not yet served by the hosted directory.** As of this
-           release ``GET /api/v2/reputation/{did}`` exists in the
-           directory's source tree but is not in the deployed image, so
-           calling this against ``synpareia.com`` returns **404** — not
-           the ``confidence: 0.0`` promised just above. That is a
-           deployment lag, not the route's design. Point ``base_url`` at
-           a directory built from a tree that mounts the route, or wait
-           for the deploy. ``submit_event`` is unaffected:
-           ``/api/v2/events`` has been live since 2026-06-10.
+        Served by the hosted directory since the 2026-08-19 deploy
+        (verified live: an unsigned GET returns 401 ``signature_missing``,
+        i.e. routed-and-refusing, not 404). A **404** from this call now
+        means the ``base_url`` points at a directory built before the
+        route existed — a deployment fact about that directory, not a
+        statement about the subject.
 
         The response is validated before it reaches you: ``subject``
         must be the DID you asked about, ``magnitude`` must be a finite

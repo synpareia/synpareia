@@ -54,6 +54,12 @@ from synpareia.proposal import (
     start_proposal,
     verify_proposal,
 )
+from synpareia.proposal_transport import (
+    DecodedProposal,
+    ProposalDecodeError,
+    decode_proposal,
+    encode_proposal,
+)
 from synpareia.seal import SealPayload, create_seal, create_seal_block
 from synpareia.seal.verify import verify_seal
 from synpareia.signing import sign, verify
@@ -65,7 +71,7 @@ from synpareia.threshold import (
 )
 from synpareia.types import AnchorType, BlockType, ChainType, ContentMode, SealType
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "AmendmentOverride",
@@ -130,6 +136,8 @@ __all__ = [
     "resolve_did_key",
     "reveal_block",
     "sign",
+    "decode_proposal",
+    "encode_proposal",
     "sign_proposal",
     "start_proposal",
     "templates",
@@ -143,6 +151,8 @@ __all__ = [
     "verify_export",
     "verify_export_structure",
     "verify_key_rotation_block",
+    "DecodedProposal",
+    "ProposalDecodeError",
     "verify_proposal",
     "verify_seal",
     "verify_threshold_commitment",
